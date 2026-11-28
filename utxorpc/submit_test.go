@@ -334,3 +334,23 @@ func TestWaitForTxKeepsWaitingForUnknownTransaction(t *testing.T) {
 	require.True(t, stream.Receive())
 	require.Equal(t, submitpb.Stage_STAGE_MEMPOOL, stream.Msg().GetStage())
 }
+
+// The schema gives ReadMempool no paging token, so a mempool too large
+// to serialize is reported rather than silently truncated into what
+// would look like a smaller mempool.
+func TestReadMempoolRefusesOversizedResponse(t *testing.T) {
+	pool := newFakeMempool()
+	pool.add(hnsutilTx(buildTx(31)))
+	pool.add(hnsutilTx(buildTx(32)))
+
+	_, client := newSubmitClient(t, &Config{
+		Chain:            newFakeChain(t, 1),
+		TxMemPool:        pool,
+		MaxResponseBytes: 60,
+	})
+
+	_, err := client.ReadMempool(t.Context(),
+		connect.NewRequest(&submitpb.ReadMempoolRequest{}))
+	require.Equal(t, connect.CodeResourceExhausted, connect.CodeOf(err))
+	require.Contains(t, err.Error(), "WatchMempool")
+}

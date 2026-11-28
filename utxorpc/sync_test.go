@@ -326,3 +326,62 @@ func requireSubscribed(t *testing.T, server *Server) {
 		return server.broker.blockSubscriberCount() > 0
 	}, 5*time.Second, 5*time.Millisecond)
 }
+
+// Item-count limits cannot bound memory on their own, so an explicit
+// multi-block request that exceeds the byte budget is refused rather
+// than silently answered short, which would read as "those blocks do
+// not exist".
+func TestFetchBlockRefusesOversizedResponse(t *testing.T) {
+	server := newTestServer(t, &Config{
+		Chain:            newFakeChain(t, 5),
+		MaxResponseBytes: 400,
+	})
+	client := syncconnect.NewSyncServiceClient(server.client(), server.url)
+
+	_, err := client.FetchBlock(t.Context(),
+		connect.NewRequest(&syncpb.FetchBlockRequest{
+			Ref: []*syncpb.BlockRef{{Height: 1}, {Height: 2}, {Height: 3}},
+		}))
+	require.Equal(t, connect.CodeResourceExhausted, connect.CodeOf(err))
+	require.Contains(t, err.Error(), "response limit")
+
+	// A single block still fits, so the limit does not break ordinary use.
+	resp, err := client.FetchBlock(t.Context(),
+		connect.NewRequest(&syncpb.FetchBlockRequest{
+			Ref: []*syncpb.BlockRef{{Height: 1}},
+		}))
+	require.NoError(t, err)
+	require.Len(t, resp.Msg.GetBlock(), 1)
+}
+
+// DumpHistory pages, so the byte budget ends a page early and the next
+// token carries the client forward rather than failing the call.
+func TestDumpHistoryPagesOnByteBudget(t *testing.T) {
+	chain := newFakeChain(t, 5)
+	server := newTestServer(t, &Config{
+		Chain:            chain,
+		MaxResponseBytes: 400,
+	})
+	client := syncconnect.NewSyncServiceClient(server.client(), server.url)
+
+	var seen int
+	var token *syncpb.BlockRef
+	for range 10 {
+		page, err := client.DumpHistory(t.Context(),
+			connect.NewRequest(&syncpb.DumpHistoryRequest{
+				StartToken: token,
+				MaxItems:   100,
+			}))
+		require.NoError(t, err)
+		// Every page must carry at least one block, or a client
+		// following the tokens would never advance.
+		require.NotEmpty(t, page.Msg.GetBlock())
+		seen += len(page.Msg.GetBlock())
+		token = page.Msg.GetNextToken()
+		if token == nil {
+			break
+		}
+	}
+	require.Nil(t, token, "paging did not terminate")
+	require.Equal(t, 6, seen)
+}

@@ -61,6 +61,7 @@ func (s *syncService) FetchBlock(
 		refs = []*syncpb.BlockRef{nil}
 	}
 
+	budget := newResponseBudget(s.server.cfg.MaxResponseBytes)
 	blocks := make([]*syncpb.AnyChainBlock, 0, len(refs))
 	for _, ref := range refs {
 		if err := ctx.Err(); err != nil {
@@ -75,6 +76,15 @@ func (s *syncService) FetchBlock(
 			return nil, connect.NewError(connect.CodeInternal,
 				fmt.Errorf("serialize block %s: %w",
 					block.Hash(), err))
+		}
+		// The caller named these blocks explicitly, so returning a
+		// short response would look like the missing ones do not
+		// exist. Refusing says what actually happened.
+		if !budget.spend(len(anyBlock.GetNativeBytes())) {
+			return nil, connect.NewError(connect.CodeResourceExhausted,
+				fmt.Errorf("requested blocks exceed the %d "+
+					"byte response limit; request fewer "+
+					"per call", s.server.cfg.MaxResponseBytes))
 		}
 		blocks = append(blocks, anyBlock)
 	}
@@ -115,7 +125,8 @@ func (s *syncService) DumpHistory(
 				"chain tip at height %d", start, best.Height))
 	}
 
-	blocks := make([]*syncpb.AnyChainBlock, 0, maxItems)
+	budget := newResponseBudget(s.server.cfg.MaxResponseBytes)
+	blocks := make([]*syncpb.AnyChainBlock, 0, min(maxItems, 1024))
 	height := start
 	for ; height <= best.Height && len(blocks) < maxItems; height++ {
 		if err := ctx.Err(); err != nil {
@@ -132,6 +143,12 @@ func (s *syncService) DumpHistory(
 			return nil, connect.NewError(connect.CodeInternal,
 				fmt.Errorf("serialize block at height %d: %w",
 					height, err))
+		}
+		// Ending the page early is not a failure here: the next
+		// token points at this block, so the client simply asks for
+		// it in the following call.
+		if !budget.spend(len(anyBlock.GetNativeBytes())) {
+			break
 		}
 		blocks = append(blocks, anyBlock)
 	}

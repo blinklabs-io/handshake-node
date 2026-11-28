@@ -561,3 +561,51 @@ func TestUtxorpcHealthAndReflection(t *testing.T) {
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	t.Logf("Reflection: HTTP/%d %d", resp.ProtoMajor, resp.StatusCode)
 }
+
+// TestUtxorpcWatchMempoolSeesJSONRPCSubmissions guards the path that
+// previously bypassed the UTxO RPC services: a transaction accepted
+// through sendrawtransaction was relayed and announced to websocket
+// clients only, so WatchMempool never saw it.
+func TestUtxorpcWatchMempoolSeesJSONRPCSubmissions(t *testing.T) {
+	h := setupUtxorpcHarness(t, 25)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	arrivals := make(chan *submitpb.TxInMempool, 8)
+	go func() {
+		stream, err := h.submit.WatchMempool(ctx,
+			connect.NewRequest(&submitpb.WatchMempoolRequest{}))
+		if err != nil {
+			close(arrivals)
+			return
+		}
+		defer func() { _ = stream.Close() }()
+		for stream.Receive() {
+			arrivals <- stream.Msg().GetTx()
+		}
+		close(arrivals)
+	}()
+
+	var seen *submitpb.TxInMempool
+	for attempt := 1; attempt <= 5 && seen == nil; attempt++ {
+		tx, _ := newSpend(t, h, int64(1_000_000*attempt))
+
+		// Submitted over JSON-RPC, not the UTxO RPC submit service.
+		sent, err := h.Client.SendRawTransaction(tx, true)
+		require.NoError(t, err)
+
+		select {
+		case arrival := <-arrivals:
+			require.NotNil(t, arrival)
+			seen = arrival
+			require.Equal(t, sent[:], arrival.GetRef())
+			t.Logf("WatchMempool saw sendrawtransaction submission: "+
+				"ref=%x stage=%s (attempt %d)",
+				arrival.GetRef(), arrival.GetStage(), attempt)
+		case <-time.After(5 * time.Second):
+		}
+	}
+	require.NotNil(t, seen,
+		"sendrawtransaction submissions never reached WatchMempool")
+	require.Equal(t, submitpb.Stage_STAGE_MEMPOOL, seen.GetStage())
+}

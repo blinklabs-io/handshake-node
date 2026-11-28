@@ -36,6 +36,7 @@ func (s *queryService) ReadUtxos(
 		return nil, err
 	}
 
+	budget := newResponseBudget(s.server.cfg.MaxResponseBytes)
 	items := make([]*querypb.AnyUtxoData, 0, len(keys))
 	for _, key := range keys {
 		if err := ctx.Err(); err != nil {
@@ -48,9 +49,16 @@ func (s *queryService) ReadUtxos(
 		// An absent or already-spent output is omitted rather than
 		// failing the batch, so a client can probe many outpoints in
 		// one call.
-		if item != nil {
-			items = append(items, item)
+		if item == nil {
+			continue
 		}
+		if !budget.spend(len(item.GetNativeBytes())) {
+			return nil, connect.NewError(connect.CodeResourceExhausted,
+				fmt.Errorf("requested outputs exceed the %d "+
+					"byte response limit; request fewer "+
+					"per call", s.server.cfg.MaxResponseBytes))
+		}
+		items = append(items, item)
 	}
 
 	return connect.NewResponse(&querypb.ReadUtxosResponse{

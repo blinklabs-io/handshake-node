@@ -72,7 +72,13 @@ func (s *submitService) ReadMempool(
 			errors.New("mempool access is not available"))
 	}
 
+	// The mempool is bounded by --maxmempoolsize, which defaults well
+	// above the response budget, so a full one cannot be serialized in
+	// a single reply. The schema gives this procedure no paging token,
+	// so a short answer would read as an empty mempool; refusing and
+	// naming the streaming alternative is the honest outcome.
 	descs := pool.TxDescs()
+	budget := newResponseBudget(s.server.cfg.MaxResponseBytes)
 	items := make([]*submitpb.TxInMempool, 0, len(descs))
 	for _, desc := range descs {
 		if err := ctx.Err(); err != nil {
@@ -81,6 +87,12 @@ func (s *submitService) ReadMempool(
 		item, err := mempoolTx(desc.Tx, submitpb.Stage_STAGE_MEMPOOL)
 		if err != nil {
 			return nil, err
+		}
+		if !budget.spend(len(item.GetNativeBytes())) {
+			return nil, connect.NewError(connect.CodeResourceExhausted,
+				fmt.Errorf("the mempool exceeds the %d byte "+
+					"response limit; follow WatchMempool "+
+					"instead", s.server.cfg.MaxResponseBytes))
 		}
 		items = append(items, item)
 	}

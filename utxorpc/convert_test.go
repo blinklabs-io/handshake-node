@@ -99,3 +99,20 @@ func TestSerializeTxOutRoundTrips(t *testing.T) {
 	require.Equal(t, txOut.Address.Version, decoded.Address.Version)
 	require.Equal(t, txOut.Covenant.Type, decoded.Covenant.Type)
 }
+
+// The budget must admit a first item larger than the whole limit, or a
+// paged procedure would stall forever on a page that never advances.
+func TestResponseBudgetAlwaysAdmitsFirstItem(t *testing.T) {
+	budget := newResponseBudget(10)
+
+	require.True(t, budget.spend(1000))
+	require.False(t, budget.spend(1))
+}
+
+func TestResponseBudgetStopsAtLimit(t *testing.T) {
+	budget := newResponseBudget(100)
+
+	require.True(t, budget.spend(60))
+	require.True(t, budget.spend(40))
+	require.False(t, budget.spend(1))
+}

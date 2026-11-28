@@ -55,6 +55,32 @@ Handshake has no slots, so block references report the block height in both the
 `height` and `slot` fields, and `timestamp` is in milliseconds. Hashes are the
 native Handshake byte order, the same order the JSON-RPC API prints.
 
+## Request and response limits
+
+The endpoint is unauthenticated, so every request and response is bounded.
+
+| Limit | Default | Applies to |
+|-------|---------|------------|
+| Request message | 8 MiB | Every procedure, enforced both on the raw body and after decompression |
+| Response chain data | 32 MiB | `FetchBlock`, `DumpHistory`, `ReadUtxos`, `ReadMempool` |
+| `FetchBlock` references | 100 | Per request |
+| `ReadUtxos` keys | 1000 | Per request |
+| `DumpHistory` page | 1000 blocks | Per request, and the page size when `max_items` is omitted |
+
+Item counts alone cannot bound memory, because a Handshake block may be up to
+4,000,000 bytes: a hundred of them is hundreds of megabytes. The byte budget is
+therefore spent while a response is built.
+
+Where the schema offers paging, exhausting the budget simply ends the page
+early and the `next_token` carries the client forward. `DumpHistory` always
+returns at least one block so a client following tokens cannot stall.
+
+Where it does not, the call fails with `RESOURCE_EXHAUSTED` rather than
+answering short, because a truncated response is indistinguishable from a
+complete one. `FetchBlock` and `ReadUtxos` name the blocks and outputs they
+want, so a short answer would read as "those do not exist"; `ReadMempool` has
+no paging token at all, and its error points at `WatchMempool` instead.
+
 ## Supported procedures
 
 ### `utxorpc.v1beta.sync.SyncService`
@@ -91,7 +117,7 @@ should reconnect with its last known block as the intersect.
 |-----------|-------|
 | `SubmitTx` | Validates into the mempool and relays, as `sendrawtransaction` does |
 | `ReadMempool` | Current mempool contents |
-| `WatchMempool` | Streams transactions as they are accepted into the mempool |
+| `WatchMempool` | Streams transactions as they are accepted into the mempool, however they arrived |
 | `WaitForTx` | Streams stage changes for specific transactions until each confirms |
 
 A transaction rejected by mempool policy or consensus returns

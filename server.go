@@ -1470,7 +1470,8 @@ func (s *server) AddRebroadcastInventory(iv *wire.InvVect, data any) {
 		return
 	}
 
-	s.modifyRebroadcastInv <- broadcastInventoryAdd{invVect: iv, data: data}
+	s.modifyRebroadcastInventory(
+		broadcastInventoryAdd{invVect: iv, data: data})
 }
 
 // RemoveRebroadcastInventory removes 'iv' from the list of items to be
@@ -1481,7 +1482,26 @@ func (s *server) RemoveRebroadcastInventory(iv *wire.InvVect) {
 		return
 	}
 
-	s.modifyRebroadcastInv <- broadcastInventoryDel(iv)
+	s.modifyRebroadcastInventory(broadcastInventoryDel(iv))
+}
+
+// modifyRebroadcastInventory hands an update to the rebroadcast handler.
+// The channel is unbuffered and the handler only runs while a submission
+// service is enabled, so the send is abandoned on shutdown rather than
+// parking the caller forever.
+func (s *server) modifyRebroadcastInventory(update any) {
+	select {
+	case s.modifyRebroadcastInv <- update:
+	case <-s.quit:
+	}
+}
+
+// submissionServicesEnabled reports whether a service that accepts user
+// transaction submissions is running. Those submissions are tracked for
+// rebroadcast until they are mined, and the goroutine that owns that
+// tracking only runs when at least one such service is active.
+func (s *server) submissionServicesEnabled() bool {
+	return s.rpcServer != nil || s.utxorpcServer != nil
 }
 
 // relayTransactions generates and relays inventory vectors for all of the
@@ -1518,8 +1538,9 @@ func (s *server) AnnounceNewTransactions(txns []*mempool.TxDesc) {
 // Transaction has one confirmation on the main chain. Now we can mark it as no
 // longer needing rebroadcasting.
 func (s *server) TransactionConfirmed(tx *hnsutil.Tx) {
-	// Rebroadcasting is only necessary when the RPC server is active.
-	if s.rpcServer == nil {
+	// Rebroadcasting is only tracked while a submission service is
+	// active, so there is nothing to retire otherwise.
+	if !s.submissionServicesEnabled() {
 		return
 	}
 
@@ -2715,13 +2736,16 @@ func (s *server) Start() {
 		go s.upnpUpdateThread()
 	}
 
-	if !cfg.DisableRPC {
+	// Start the rebroadcastHandler, which ensures transactions submitted
+	// by users are rebroadcast until they are included in a block. Both
+	// the JSON-RPC and UTxO RPC servers feed it, and its channel is
+	// unbuffered, so it must run whenever either one is enabled.
+	if s.submissionServicesEnabled() {
 		s.wg.Add(1)
-
-		// Start the rebroadcastHandler, which ensures user tx received by
-		// the RPC server are rebroadcast until being included in a block.
 		go s.rebroadcastHandler()
+	}
 
+	if !cfg.DisableRPC {
 		s.rpcServer.cfg.StartupTime = s.startupTime
 		s.rpcServer.Start()
 	}

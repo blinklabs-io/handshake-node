@@ -107,3 +107,30 @@ func serializeTx(tx *wire.MsgTx) ([]byte, error) {
 	}
 	return buf.Bytes(), nil
 }
+
+// responseBudget tracks the chain bytes accumulated into one response.
+// Item-count limits cannot bound memory on their own, because a
+// Handshake block may be up to wire.MaxBlockPayload bytes: a hundred of
+// them is hundreds of megabytes. Every procedure that returns chain
+// data spends from a budget while it builds its response.
+type responseBudget struct {
+	remaining int
+	spent     bool
+}
+
+func newResponseBudget(limit int) *responseBudget {
+	return &responseBudget{remaining: limit}
+}
+
+// spend reserves size bytes and reports whether they fit. The first
+// item is always admitted so that a paged procedure cannot stall on an
+// item larger than the whole budget, which would leave a client looping
+// on a page that never advances.
+func (b *responseBudget) spend(size int) bool {
+	if b.spent && size > b.remaining {
+		return false
+	}
+	b.spent = true
+	b.remaining -= size
+	return true
+}

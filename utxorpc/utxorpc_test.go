@@ -5,6 +5,8 @@
 package utxorpc
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -20,11 +22,14 @@ import (
 	"connectrpc.com/connect"
 	"connectrpc.com/grpchealth"
 	"github.com/blinklabs-io/handshake-node/chaincfg"
+	"github.com/blinklabs-io/handshake-node/chaincfg/chainhash"
 	"github.com/stretchr/testify/require"
+	querypb "github.com/utxorpc/go-codegen/utxorpc/v1beta/query"
 	"github.com/utxorpc/go-codegen/utxorpc/v1beta/query/queryconnect"
 	"github.com/utxorpc/go-codegen/utxorpc/v1beta/submit/submitconnect"
 	syncpb "github.com/utxorpc/go-codegen/utxorpc/v1beta/sync"
 	"github.com/utxorpc/go-codegen/utxorpc/v1beta/sync/syncconnect"
+	"google.golang.org/protobuf/encoding/protojson"
 )
 
 func TestNewRejectsIncompleteConfig(t *testing.T) {
@@ -246,4 +251,103 @@ func selfSignedCert(t *testing.T) tls.Certificate {
 		Certificate: [][]byte{der},
 		PrivateKey:  key,
 	}
+}
+
+func TestNewAppliesDefaultByteLimits(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+
+	server, err := New(&Config{
+		Listeners:   []net.Listener{listener},
+		Chain:       newFakeChain(t, 1),
+		ChainParams: &chaincfg.MainNetParams,
+	})
+	require.NoError(t, err)
+	require.Equal(t, DefaultMaxRequestBytes, server.cfg.MaxRequestBytes)
+	require.Equal(t, DefaultMaxResponseBytes, server.cfg.MaxResponseBytes)
+
+	server, err = New(&Config{
+		Listeners:        []net.Listener{listener},
+		Chain:            newFakeChain(t, 1),
+		ChainParams:      &chaincfg.MainNetParams,
+		MaxRequestBytes:  11,
+		MaxResponseBytes: 12,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 11, server.cfg.MaxRequestBytes)
+	require.Equal(t, 12, server.cfg.MaxResponseBytes)
+}
+
+// The service is unauthenticated, so an oversized request must be
+// rejected rather than buffered.
+func TestOversizedRequestIsRejected(t *testing.T) {
+	server := newTestServer(t, &Config{
+		Chain:           newFakeChain(t, 1),
+		MaxRequestBytes: 1024,
+		MaxUtxoKeys:     100_000,
+	})
+	client := queryconnect.NewQueryServiceClient(server.client(), server.url)
+
+	keys := make([]*querypb.TxoRef, 0, 2000)
+	for i := range 2000 {
+		hash := chainhash.Hash{}
+		hash[0] = byte(i)
+		hash[1] = byte(i >> 8)
+		keys = append(keys, &querypb.TxoRef{Hash: hash[:]})
+	}
+
+	_, err := client.ReadUtxos(t.Context(),
+		connect.NewRequest(&querypb.ReadUtxosRequest{Keys: keys}))
+	require.Error(t, err)
+	require.Contains(t,
+		[]connect.Code{
+			connect.CodeResourceExhausted,
+			connect.CodeInvalidArgument,
+			connect.CodeInternal,
+			connect.CodeUnknown,
+		},
+		connect.CodeOf(err), "got %v: %s", connect.CodeOf(err), err)
+}
+
+// A compressed body that expands past the limit must be rejected after
+// decompression, which is the case a raw body cap alone would miss.
+func TestOversizedCompressedRequestIsRejected(t *testing.T) {
+	server := newTestServer(t, &Config{
+		Chain:           newFakeChain(t, 1),
+		MaxRequestBytes: 1024,
+		MaxUtxoKeys:     100_000,
+	})
+
+	keys := make([]*querypb.TxoRef, 0, 5000)
+	for range 5000 {
+		hash := chainhash.Hash{}
+		keys = append(keys, &querypb.TxoRef{Hash: hash[:]})
+	}
+	body, err := protojson.Marshal(&querypb.ReadUtxosRequest{Keys: keys})
+	require.NoError(t, err)
+
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	_, err = writer.Write(body)
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+
+	// Highly repetitive keys compress far below the raw cap, so the
+	// request only trips the limit once connect has decompressed it.
+	require.Less(t, compressed.Len(), 1024)
+	require.Greater(t, len(body), 1024)
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost,
+		server.url+"/utxorpc.v1beta.query.QueryService/ReadUtxos",
+		bytes.NewReader(compressed.Bytes()))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "gzip")
+
+	resp, err := server.client().Do(req)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	require.NotEqual(t, http.StatusOK, resp.StatusCode,
+		"decompressed request over the limit must be rejected")
 }

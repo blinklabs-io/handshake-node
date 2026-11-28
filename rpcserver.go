@@ -5084,14 +5084,11 @@ func handleSendRawTransaction(s *rpcServer, cmd any, closeChan <-chan struct{}) 
 		return nil, internalRPCError(errStr, "")
 	}
 
-	// Generate and relay inventory vectors for all newly accepted
-	// transactions into the memory pool due to the original being
-	// accepted.
-	s.cfg.ConnMgr.RelayTransactions(acceptedTxs)
-
-	// Notify both websocket and getblocktemplate long poll clients of all
-	// newly accepted transactions.
-	s.NotifyNewTransactions(acceptedTxs)
+	// Relay the newly accepted transactions and notify every local
+	// subscriber. Going through the shared announce path rather than
+	// relaying directly is what lets transactions submitted here reach
+	// the UTxO RPC streaming services as well.
+	s.cfg.ConnMgr.AnnounceNewTransactions(acceptedTxs)
 
 	// Keep track of all the sendrawtransaction request txns so that they
 	// can be rebroadcast if they don't make their way into a block.
@@ -6683,9 +6680,11 @@ type rpcserverConnManager interface {
 	// peers that are not already known to have it.
 	RelayInventory(invVect *wire.InvVect, data any)
 
-	// RelayTransactions generates and relays inventory vectors for all of
-	// the passed transactions to all connected peers.
-	RelayTransactions(txns []*mempool.TxDesc)
+	// AnnounceNewTransactions relays the passed transactions to all
+	// connected peers and notifies every interested local subscriber,
+	// which includes websocket clients, getblocktemplate long polls,
+	// and the UTxO RPC streaming services.
+	AnnounceNewTransactions(txns []*mempool.TxDesc)
 
 	// NodeAddresses returns an array consisting node addresses which can
 	// potentially be used to find new nodes in the network.

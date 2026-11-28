@@ -40,6 +40,18 @@ const (
 	// page size used when a request omits max_items.
 	DefaultMaxHistoryItems = 1000
 
+	// DefaultMaxRequestBytes caps a single decoded request message. The
+	// largest legitimate request is a SubmitTx carrying a transaction,
+	// which consensus already bounds by the maximum block payload, so
+	// this leaves room for that plus framing.
+	DefaultMaxRequestBytes = 8 << 20
+
+	// DefaultMaxResponseBytes caps the chain data accumulated into a
+	// single response. Item-count limits are not enough on their own:
+	// a Handshake block may be up to wire.MaxBlockPayload bytes, so a
+	// few hundred of them would otherwise be gigabytes.
+	DefaultMaxResponseBytes = 32 << 20
+
 	// compressMinBytes is the response size above which connect
 	// compresses. Below it, framing overhead outweighs the saving.
 	compressMinBytes = 1024
@@ -84,6 +96,11 @@ type Config struct {
 	MaxBlockRefs    int
 	MaxUtxoKeys     int
 	MaxHistoryItems int
+
+	// MaxRequestBytes and MaxResponseBytes override the corresponding
+	// Default limits. Zero or negative selects the default.
+	MaxRequestBytes  int
+	MaxResponseBytes int
 }
 
 // Server serves the UTxO RPC services over the configured listeners.
@@ -123,6 +140,12 @@ func New(config *Config) (*Server, error) {
 	if cfg.MaxHistoryItems <= 0 {
 		cfg.MaxHistoryItems = DefaultMaxHistoryItems
 	}
+	if cfg.MaxRequestBytes <= 0 {
+		cfg.MaxRequestBytes = DefaultMaxRequestBytes
+	}
+	if cfg.MaxResponseBytes <= 0 {
+		cfg.MaxResponseBytes = DefaultMaxResponseBytes
+	}
 
 	return &Server{cfg: cfg, broker: newBroker()}, nil
 }
@@ -138,28 +161,39 @@ var serviceNames = []string{
 
 func (s *Server) handler() http.Handler {
 	mux := http.NewServeMux()
-	compress := connect.WithCompressMinBytes(compressMinBytes)
+	// The service is unauthenticated, so every handler caps the size of
+	// a decoded request message. connect applies this limit after
+	// decompression, which is what stops a small compressed body from
+	// expanding into an arbitrarily large one.
+	options := connect.WithOptions(
+		connect.WithCompressMinBytes(compressMinBytes),
+		connect.WithReadMaxBytes(s.cfg.MaxRequestBytes),
+	)
 
 	syncPath, syncHandler := syncconnect.NewSyncServiceHandler(
-		&syncService{server: s}, compress)
+		&syncService{server: s}, options)
 	mux.Handle(syncPath, syncHandler)
 
 	queryPath, queryHandler := queryconnect.NewQueryServiceHandler(
-		&queryService{server: s}, compress)
+		&queryService{server: s}, options)
 	mux.Handle(queryPath, queryHandler)
 
 	submitPath, submitHandler := submitconnect.NewSubmitServiceHandler(
-		&submitService{server: s}, compress)
+		&submitService{server: s}, options)
 	mux.Handle(submitPath, submitHandler)
 
 	checker := grpchealth.NewStaticChecker(serviceNames...)
-	mux.Handle(grpchealth.NewHandler(checker, compress))
+	mux.Handle(grpchealth.NewHandler(checker, options))
 
 	reflector := grpcreflect.NewStaticReflector(serviceNames...)
-	mux.Handle(grpcreflect.NewHandlerV1(reflector, compress))
-	mux.Handle(grpcreflect.NewHandlerV1Alpha(reflector, compress))
+	mux.Handle(grpcreflect.NewHandlerV1(reflector, options))
+	mux.Handle(grpcreflect.NewHandlerV1Alpha(reflector, options))
 
-	return mux
+	// The connect limit bounds a decoded message; this bounds the bytes
+	// read off the wire before decoding, so an oversized or endless body
+	// is rejected without being buffered. No procedure takes a client
+	// stream, so every request body is a single message.
+	return http.MaxBytesHandler(mux, int64(s.cfg.MaxRequestBytes))
 }
 
 // Start begins serving on the configured listeners. It returns without
