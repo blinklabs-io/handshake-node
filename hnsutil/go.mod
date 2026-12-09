@@ -1,6 +1,6 @@
 module github.com/blinklabs-io/handshake-node/hnsutil
 
-go 1.26.10
+go 1.27.0
 
 require (
 	github.com/aead/siphash v1.0.1
@@ -16,7 +16,7 @@ require (
 require (
 	github.com/btcsuite/btcd/chainhash/v2 v2.0.0 // indirect
 	github.com/btcsuite/btclog v1.0.0 // indirect
-	github.com/deatil/go-cryptobin v1.1.1022 // indirect
+	github.com/deatil/go-cryptobin v1.1.1028 // indirect
 	github.com/decred/dcrd/crypto/blake256 v1.1.0 // indirect
 	github.com/miekg/dns v1.1.73 // indirect
 	golang.org/x/net v0.62.0 // indirect
