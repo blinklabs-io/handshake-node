@@ -18,8 +18,8 @@ require (
 	github.com/btcsuite/btclog v1.0.0 // indirect
 	github.com/deatil/go-cryptobin v1.1.1022 // indirect
 	github.com/decred/dcrd/crypto/blake256 v1.1.0 // indirect
-	github.com/miekg/dns v1.1.73 // indirect
-	golang.org/x/net v0.62.0 // indirect
+	github.com/miekg/dns v1.1.74 // indirect
+	golang.org/x/net v0.63.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 )
 
