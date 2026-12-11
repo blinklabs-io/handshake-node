@@ -3,7 +3,7 @@ module github.com/blinklabs-io/handshake-node
 require (
 	connectrpc.com/connect v1.20.0
 	connectrpc.com/grpchealth v1.5.0
-	connectrpc.com/grpcreflect v1.3.0
+	connectrpc.com/grpcreflect v1.3.1
 	github.com/blinklabs-io/handshake-node/chaincfg/chainhash v0.0.0-00010101000000-000000000000
 	github.com/blinklabs-io/handshake-node/hnsutil v0.0.0-00010101000000-000000000000
 	github.com/btcsuite/btcd/btcec/v2 v2.5.1
