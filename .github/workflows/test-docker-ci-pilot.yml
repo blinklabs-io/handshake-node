@@ -1,0 +1,20 @@
+name: Docker CI pilot
+
+on:
+  push:
+    branches: [ci/docker-ci-pilot-edd7a8e]
+
+permissions:
+  contents: read
+
+jobs:
+  orchestrate:
+    uses: blinklabs-io/shared-actions/.github/workflows/reuseable-ci-docker-multiarch.yml@edd7a8ea2f1f755b7a1ec9934eb1c0e639dec834
+    with:
+      build-args: |-
+        VERSION=${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        COMMIT_HASH=${{ github.sha }}
+      check-dockerfile: true
+      image-name: blinklabs-io/handshake-node
+      scan-image: true
+      smoke-test-script: .github/scripts/test-image.sh
