@@ -1,0 +1,277 @@
+name: Reuseable Docker CI (Multi-arch Native)
+
+# Runs a per-arch Docker build-only CI check using native runners (no QEMU).
+# Intended for repositories whose publish workflow uses native arm64 runners
+# and separate per-arch build jobs rather than QEMU-based multi-platform builds.
+
+on:
+  workflow_call:
+    inputs:
+      image-name:
+        description: >
+          Container image name without registry prefix
+          (e.g. blinklabs-io/cardano-cli).
+        required: true
+        type: string
+      build-target:
+        description: >
+          Dockerfile build target (stage name) passed as --target.
+          Leave empty to build the default (last) stage.
+        required: false
+        type: string
+        default: ""
+      architectures:
+        description: >
+          JSON array of architectures to build, each on its native runner. Only amd64 and arm64 are accepted.
+          Use '["amd64"]' for an image that is only published for amd64.
+        required: false
+        type: string
+        default: '["amd64","arm64"]'
+      build-args:
+        description: Build ARG values passed to the Docker build (multi-line KEY=VALUE pairs).
+        required: false
+        type: string
+        default: ""
+      check-dockerfile:
+        description: Run `docker build --check` against the Dockerfile before building.
+        required: false
+        type: boolean
+        default: false
+      pre-build-script:
+        description: Workspace-relative Bash script that must pass once before any image build.
+        required: false
+        type: string
+        default: ""
+      smoke-test-script:
+        description: Workspace-relative Bash script to test each loaded image using IMAGE_ID and ARCH.
+        required: false
+        type: string
+        default: ""
+      scan-image:
+        description: Fail on HIGH or CRITICAL vulnerabilities in each local image.
+        required: false
+        type: boolean
+        default: false
+      max-parallel:
+        description: Maximum number of architecture builds to run concurrently.
+        required: false
+        type: number
+        default: 2
+      timeout-minutes:
+        description: Job backstop against a wedged runner.
+        required: false
+        type: number
+        default: 360
+
+permissions:
+  contents: read
+
+jobs:
+  pre-build:
+    if: inputs.pre-build-script != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 https://github.com/actions/checkout/releases/tag/v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run pre-build check
+        shell: bash
+        env:
+          CHECK_SCRIPT: ${{ inputs.pre-build-script }}
+        run: &run-check-script |
+          workspace=$(realpath "$GITHUB_WORKSPACE")
+          if [[ "$CHECK_SCRIPT" == /* ]] ||
+             ! script=$(realpath "$workspace/$CHECK_SCRIPT") ||
+             [[ "$script" != "$workspace/"* || ! -f "$script" ]]; then
+            echo '::error::check script must resolve to a file inside the checkout'
+            exit 1
+          fi
+          bash -e -o pipefail -- "$script"
+
+  build:
+    needs: [pre-build]
+    # Schedule the required build checks even when pre-build fails.
+    if: ${{ !cancelled() }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ inputs.max-parallel }}
+      matrix:
+        arch: ${{ fromJson(inputs.architectures) }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    steps:
+      - name: Require successful pre-build check
+        shell: bash
+        env:
+          PRE_BUILD_RESULT: ${{ needs.pre-build.result }}
+          PRE_BUILD_SCRIPT: ${{ inputs.pre-build-script }}
+        run: |
+          if [[ "$PRE_BUILD_RESULT" == 'success' ||
+                ( "$PRE_BUILD_RESULT" == 'skipped' && -z "$PRE_BUILD_SCRIPT" ) ]]; then
+            exit 0
+          fi
+          echo '::error::pre-build check must succeed before Docker can build'
+          exit 1
+      - name: Validate architecture
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          # The runner and tag suffix below are only defined for these two.
+          case "$ARCH" in
+            amd64|arm64) ;;
+            *) echo "::error::unsupported architecture '$ARCH'; use amd64 or arm64"; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 https://github.com/actions/checkout/releases/tag/v7.0.1
+        with:
+          fetch-depth: '0'
+          persist-credentials: false
+
+      - name: Enable the containerd image store for this pilot
+        uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+        with:
+          version: v28.0.4
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
+      - name: Verify containerd image store
+        run: docker info --format '{{json .DriverStatus}}' | grep -F 'io.containerd.snapshotter.v1'
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1 https://github.com/docker/setup-buildx-action/releases/tag/v4.4.1
+
+      - name: Check Dockerfile
+        if: inputs.check-dockerfile
+        env:
+          BUILD_TARGET: ${{ inputs.build-target }}
+          BUILD_ARGS: ${{ inputs.build-args }}
+        run: |
+          _flags=()
+          if [ -n "$BUILD_TARGET" ]; then
+            _flags+=(--target "$BUILD_TARGET")
+          fi
+          while IFS= read -r _arg; do
+            [ -z "$_arg" ] && continue
+            _flags+=(--build-arg "$_arg")
+          done <<< "$BUILD_ARGS"
+          docker build --check "${_flags[@]}" .
+
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0 https://github.com/docker/metadata-action/releases/tag/v6.2.0
+        with:
+          images: ghcr.io/${{ inputs.image-name }}
+          flavor: |
+            latest=false
+            suffix=-${{ matrix.arch == 'arm64' && 'arm64v8' || 'amd64' }}
+
+      - name: Build Docker image
+        id: image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0 https://github.com/docker/build-push-action/releases/tag/v7.4.0
+        with:
+          context: .
+          push: false
+          load: ${{ inputs.smoke-test-script != '' || inputs.scan-image }}
+          platforms: linux/${{ matrix.arch }}
+          target: ${{ inputs.build-target }}
+          build-args: ${{ inputs.build-args }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=buildkit-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=buildkit-${{ matrix.arch }}
+
+      - name: Verify local image
+        if: inputs.smoke-test-script != '' || inputs.scan-image
+        shell: bash
+        env:
+          IMAGE_ID: ${{ steps.image.outputs.imageid }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          if [[ ! "$IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo '::error::Build did not return a valid image ID'
+            exit 1
+          fi
+          actual=$(docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$IMAGE_ID")
+          if [[ "$actual" != "$IMAGE_ID linux/$ARCH" ]]; then
+            echo '::error::Local image does not match the build ID and platform'
+            exit 1
+          fi
+
+      - name: Select Trivy release
+        if: inputs.scan-image
+        id: scan-cache
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          case "$ARCH" in
+            amd64)
+              platform=64bit
+              checksum=bbb64b9695866ce4a7a8f5c9592002c5961cab378577fa3f8a040df362b9b2ea
+              ;;
+            arm64)
+              platform=ARM64
+              checksum=2ca2c023109c2db6b2b77366b6717291452d4531167377d95c79547f0c8e3467
+              ;;
+            *) exit 1 ;;
+          esac
+          {
+            echo "archive=trivy_0.72.0_Linux-$platform.tar.gz"
+            echo "checksum=$checksum"
+            echo "day=$(date -u +%F)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Cache Trivy archive
+        if: inputs.scan-image
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/${{ steps.scan-cache.outputs.archive }}
+          key: docker-ci-trivy-${{ steps.scan-cache.outputs.checksum }}
+
+      # Keep installer credentials and caller configuration out of the scan.
+      - name: Install Trivy
+        if: inputs.scan-image
+        shell: bash
+        env:
+          ARCHIVE: ${{ steps.scan-cache.outputs.archive }}
+          CHECKSUM: ${{ steps.scan-cache.outputs.checksum }}
+        run: |
+          cd "$RUNNER_TEMP"
+          if [[ ! -f "$ARCHIVE" ]]; then
+            curl --fail --silent --show-error --location --retry 3 \
+              "https://github.com/aquasecurity/trivy/releases/download/v0.72.0/$ARCHIVE" -o "$ARCHIVE"
+          fi
+          printf '%s  %s\n' "$CHECKSUM" "$ARCHIVE" | sha256sum -c -
+          bin=$(mktemp -d "$RUNNER_TEMP/trivy-bin.XXXXXXXX")
+          tar -xzf "$ARCHIVE" -C "$bin" trivy
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: Cache Trivy database
+        if: inputs.scan-image
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/trivy/db
+          key: docker-ci-trivy-db-${{ steps.scan-cache.outputs.day }}
+          restore-keys: docker-ci-trivy-db-
+
+      - name: Scan image
+        if: inputs.scan-image
+        shell: bash
+        env:
+          IMAGE_ID: ${{ steps.image.outputs.imageid }}
+        run: |
+          # Trivy discovers configuration and ignore files in its working directory.
+          scan_dir=$(mktemp -d "$RUNNER_TEMP/trivy-scan.XXXXXXXX")
+          cd "$scan_dir"
+          trivy image --image-src docker --scanners vuln \
+            --severity HIGH,CRITICAL --exit-code 1 "$IMAGE_ID"
+
+      - name: Smoke test image
+        if: inputs.smoke-test-script != ''
+        shell: bash
+        env:
+          CHECK_SCRIPT: ${{ inputs.smoke-test-script }}
+          IMAGE_ID: ${{ steps.image.outputs.imageid }}
+          ARCH: ${{ matrix.arch }}
+        run: *run-check-script

@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   orchestrate:
-    uses: blinklabs-io/shared-actions/.github/workflows/reuseable-ci-docker-multiarch.yml@edd7a8ea2f1f755b7a1ec9934eb1c0e639dec834
+    uses: ./.github/workflows/test-containerd-reusable.yml
     with:
       build-args: |-
         VERSION=${{ github.ref_type == 'tag' && github.ref_name || '' }}
