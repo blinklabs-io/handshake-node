@@ -51,6 +51,12 @@ const (
 	// authenticate during the HTTP upgrade has to send the authenticate
 	// command before it is disconnected.
 	websocketAuthTimeout = time.Second * rpcAuthTimeoutSeconds
+
+	// websocketWriteTimeout is how long writing a single message to a
+	// websocket client may take before the client is disconnected.  It is
+	// generous so that a slow link can still receive a large reply, while a
+	// client that stops reading is eventually dropped.
+	websocketWriteTimeout = 5 * time.Minute
 )
 
 // wsUpgrader upgrades HTTP requests to websocket connections.  Origin checks
@@ -2150,6 +2156,11 @@ out:
 		// closed.
 		select {
 		case r := <-c.sendChan:
+			// Setting the deadline only records it for the write
+			// below, so it cannot fail.
+			_ = c.conn.SetWriteDeadline(
+				time.Now().Add(websocketWriteTimeout),
+			)
 			err := c.conn.WriteMessage(websocket.TextMessage, r.msg)
 			if err != nil {
 				c.Disconnect()

@@ -730,3 +730,24 @@ func TestWebsocketHTTPAuthenticated(t *testing.T) {
 		}
 	})
 }
+
+// TestWebsocketWriteTimeout checks that an authenticated client that stops
+// reading is disconnected once a write to it times out.
+//
+// Not t.Parallel: the server swaps the package-level cfg.
+func TestWebsocketWriteTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ts := newWSTestServer(t, true)
+		conn := ts.dial(t)
+
+		// The client never reads the reply, so writing it blocks until
+		// the write times out.
+		start := time.Now()
+		sendText(t, conn, malformedRequest(1))
+		ts.waitDone(t)
+		if got := time.Since(start); got != websocketWriteTimeout {
+			t.Fatalf("disconnected after %v, want %v", got,
+				websocketWriteTimeout)
+		}
+	})
+}
