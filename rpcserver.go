@@ -1836,6 +1836,12 @@ func getDifficultyRatio(bits uint32, params *chaincfg.Params) float64 {
 func handleGetBlock(s *rpcServer, cmd any, closeChan <-chan struct{}) (any, error) {
 	c := cmd.(*hnsjson.GetBlockCmd)
 
+	// A JSON null verbosity decodes to nil despite the struct default.
+	verbosity := 1
+	if c.Verbosity != nil {
+		verbosity = *c.Verbosity
+	}
+
 	// Load the raw block bytes from the database.
 	hash, err := chainhash.NewHashFromStr(c.Hash)
 	if err != nil {
@@ -1869,7 +1875,7 @@ func handleGetBlock(s *rpcServer, cmd any, closeChan <-chan struct{}) (any, erro
 
 	// If verbosity is 0, return the sanitized serialized block as a hex
 	// encoded string.
-	if c.Verbosity != nil && *c.Verbosity == 0 {
+	if verbosity == 0 {
 		return hex.EncodeToString(serializedBlock), nil
 	}
 
@@ -1915,7 +1921,7 @@ func handleGetBlock(s *rpcServer, cmd any, closeChan <-chan struct{}) (any, erro
 		NextHash:      nextHashString,
 	}
 
-	if *c.Verbosity == 1 {
+	if verbosity == 1 {
 		transactions := blk.Transactions()
 		txNames := make([]string, len(transactions))
 		for i, tx := range transactions {
