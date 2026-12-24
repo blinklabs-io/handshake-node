@@ -9,4 +9,4 @@ permissions:
 
 jobs:
   orchestrate:
-    uses: blinklabs-io/actions/.github/workflows/reuseable-conventional-commits.yml@main
+    uses: blinklabs-io/shared-actions/.github/workflows/reuseable-conventional-commits.yml@main

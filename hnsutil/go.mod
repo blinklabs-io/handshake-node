@@ -10,7 +10,7 @@ require (
 	github.com/davecgh/go-spew v1.1.1
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1
 	github.com/kkdai/bstream v1.0.0
-	golang.org/x/crypto v0.58.0
+	golang.org/x/crypto v0.61.0
 )
 
 require (
@@ -18,9 +18,9 @@ require (
 	github.com/btcsuite/btclog v1.0.0 // indirect
 	github.com/deatil/go-cryptobin v1.1.1022 // indirect
 	github.com/decred/dcrd/crypto/blake256 v1.1.0 // indirect
-	github.com/miekg/dns v1.1.73 // indirect
-	golang.org/x/net v0.60.0 // indirect
-	golang.org/x/sys v0.49.0 // indirect
+	github.com/miekg/dns v1.1.74 // indirect
+	golang.org/x/net v0.64.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
 )
 
 replace (

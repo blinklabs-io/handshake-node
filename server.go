@@ -41,6 +41,7 @@ import (
 	"github.com/blinklabs-io/handshake-node/netsync"
 	"github.com/blinklabs-io/handshake-node/peer"
 	"github.com/blinklabs-io/handshake-node/txscript"
+	"github.com/blinklabs-io/handshake-node/utxorpc"
 	"github.com/blinklabs-io/handshake-node/wire"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/decred/dcrd/lru"
@@ -267,6 +268,7 @@ type server struct {
 	metrics              *nodeMetrics
 	metricsServer        *metricsServer
 	stratumServer        *stratum.Server
+	utxorpcServer        *utxorpc.Server
 	brontideIdentity     *btcec.PrivateKey
 	brontideStaticKey    [brontide.PublicKeySize]byte
 	modifyRebroadcastInv chan any
@@ -1468,7 +1470,8 @@ func (s *server) AddRebroadcastInventory(iv *wire.InvVect, data any) {
 		return
 	}
 
-	s.modifyRebroadcastInv <- broadcastInventoryAdd{invVect: iv, data: data}
+	s.modifyRebroadcastInventory(
+		broadcastInventoryAdd{invVect: iv, data: data})
 }
 
 // RemoveRebroadcastInventory removes 'iv' from the list of items to be
@@ -1479,7 +1482,26 @@ func (s *server) RemoveRebroadcastInventory(iv *wire.InvVect) {
 		return
 	}
 
-	s.modifyRebroadcastInv <- broadcastInventoryDel(iv)
+	s.modifyRebroadcastInventory(broadcastInventoryDel(iv))
+}
+
+// modifyRebroadcastInventory hands an update to the rebroadcast handler.
+// The channel is unbuffered and the handler only runs while a submission
+// service is enabled, so the send is abandoned on shutdown rather than
+// parking the caller forever.
+func (s *server) modifyRebroadcastInventory(update any) {
+	select {
+	case s.modifyRebroadcastInv <- update:
+	case <-s.quit:
+	}
+}
+
+// submissionServicesEnabled reports whether a service that accepts user
+// transaction submissions is running. Those submissions are tracked for
+// rebroadcast until they are mined, and the goroutine that owns that
+// tracking only runs when at least one such service is active.
+func (s *server) submissionServicesEnabled() bool {
+	return s.rpcServer != nil || s.utxorpcServer != nil
 }
 
 // relayTransactions generates and relays inventory vectors for all of the
@@ -1505,13 +1527,20 @@ func (s *server) AnnounceNewTransactions(txns []*mempool.TxDesc) {
 	if s.rpcServer != nil {
 		s.rpcServer.NotifyNewTransactions(txns)
 	}
+
+	if s.utxorpcServer != nil {
+		for _, txD := range txns {
+			s.utxorpcServer.NotifyMempoolTx(txD.Tx)
+		}
+	}
 }
 
 // Transaction has one confirmation on the main chain. Now we can mark it as no
 // longer needing rebroadcasting.
 func (s *server) TransactionConfirmed(tx *hnsutil.Tx) {
-	// Rebroadcasting is only necessary when the RPC server is active.
-	if s.rpcServer == nil {
+	// Rebroadcasting is only tracked while a submission service is
+	// active, so there is nothing to retire otherwise.
+	if !s.submissionServicesEnabled() {
 		return
 	}
 
@@ -2707,13 +2736,16 @@ func (s *server) Start() {
 		go s.upnpUpdateThread()
 	}
 
-	if !cfg.DisableRPC {
+	// Start the rebroadcastHandler, which ensures transactions submitted
+	// by users are rebroadcast until they are included in a block. Both
+	// the JSON-RPC and UTxO RPC servers feed it, and its channel is
+	// unbuffered, so it must run whenever either one is enabled.
+	if s.submissionServicesEnabled() {
 		s.wg.Add(1)
-
-		// Start the rebroadcastHandler, which ensures user tx received by
-		// the RPC server are rebroadcast until being included in a block.
 		go s.rebroadcastHandler()
+	}
 
+	if !cfg.DisableRPC {
 		s.rpcServer.cfg.StartupTime = s.startupTime
 		s.rpcServer.Start()
 	}
@@ -2724,6 +2756,10 @@ func (s *server) Start() {
 
 	if s.stratumServer != nil {
 		s.stratumServer.Start()
+	}
+
+	if s.utxorpcServer != nil {
+		s.utxorpcServer.Start()
 	}
 
 	// Start the CPU miner if generation is enabled.
@@ -2743,13 +2779,7 @@ func (s *server) Stop() error {
 
 	srvrLog.Warnf("Server shutting down")
 
-	if s.stratumServer != nil {
-		s.stratumServer.Stop()
-	}
-
-	if s.metricsServer != nil {
-		s.metricsServer.Stop()
-	}
+	s.stopOptionalServers()
 
 	// Stop the CPU miner if needed
 	s.cpuMiner.Stop()
@@ -3420,9 +3450,7 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 		listeners, err := setupPlainListeners(cfg.StratumListeners,
 			"stratum")
 		if err != nil {
-			if s.metricsServer != nil {
-				s.metricsServer.Stop()
-			}
+			s.stopOptionalServers()
 			return nil, err
 		}
 		authorize := func(user, pass string) bool {
@@ -3444,14 +3472,65 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 			for _, listener := range listeners {
 				_ = listener.Close()
 			}
-			if s.metricsServer != nil {
-				s.metricsServer.Stop()
-			}
+			s.stopOptionalServers()
 			return nil, err
 		}
 	}
 
+	if len(cfg.UtxoRPCListeners) > 0 {
+		listeners, err := setupPlainListeners(cfg.UtxoRPCListeners,
+			"utxorpc")
+		if err != nil {
+			s.stopOptionalServers()
+			return nil, err
+		}
+
+		utxorpcCfg := &utxorpc.Config{
+			Listeners:   listeners,
+			Chain:       s.chain,
+			ChainParams: chainParams,
+			TxMemPool:   s.txMemPool,
+			Submitter:   &utxorpcSubmitter{server: &s},
+		}
+		if s.txIndex != nil {
+			utxorpcCfg.TxFetcher = &utxorpcTxFetcher{
+				txIndex: s.txIndex,
+				db:      db,
+			}
+		}
+		if !cfg.DisableTLS {
+			utxorpcCfg.TLSConfig, err = utxorpcTLSConfig()
+		}
+		if err == nil {
+			s.utxorpcServer, err = utxorpc.New(utxorpcCfg)
+		}
+		if err != nil {
+			for _, listener := range listeners {
+				_ = listener.Close()
+			}
+			s.stopOptionalServers()
+			return nil, err
+		}
+
+		s.chain.Subscribe(s.handleUtxoRPCBlockchainNotification)
+	}
+
 	return &s, nil
+}
+
+// stopOptionalServers shuts down whichever of the optional listeners
+// have already been constructed. It is used to unwind cleanly when a
+// later one fails to start.
+func (s *server) stopOptionalServers() {
+	if s.utxorpcServer != nil {
+		s.utxorpcServer.Stop()
+	}
+	if s.stratumServer != nil {
+		s.stratumServer.Stop()
+	}
+	if s.metricsServer != nil {
+		s.metricsServer.Stop()
+	}
 }
 
 // initListeners initializes the configured net listeners and adds any bound

@@ -228,10 +228,13 @@ func (cm *rpcConnManager) RelayInventory(iv *wire.InvVect, data any) {
 	cm.server.RelayInventory(iv, data)
 }
 
-// RelayTransactions generates and relays inventory vectors for all of the
-// passed transactions to all connected peers.
-func (cm *rpcConnManager) RelayTransactions(txns []*mempool.TxDesc) {
-	cm.server.relayTransactions(txns)
+// AnnounceNewTransactions relays the passed transactions to all connected
+// peers and notifies every interested local subscriber.
+//
+// This function is safe for concurrent access and is part of the
+// rpcserverConnManager interface implementation.
+func (cm *rpcConnManager) AnnounceNewTransactions(txns []*mempool.TxDesc) {
+	cm.server.AnnounceNewTransactions(txns)
 }
 
 // NodeAddresses returns an array consisting node addresses which can
