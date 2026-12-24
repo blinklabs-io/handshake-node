@@ -41,13 +41,22 @@ const (
 	// store in memory.
 	maxRejectedBlocks = wire.MaxInvPerMsg
 
-	// maxRequestedBlocks is the maximum number of requested block
-	// hashes to store in memory.
+	// maxRequestedBlocks is the maximum number of requested block hashes
+	// held across all peers.  Requests beyond it are dropped rather than
+	// evicting an existing entry.
 	maxRequestedBlocks = wire.MaxInvPerMsg
 
-	// maxRequestedTxns is the maximum number of requested transactions
-	// hashes to store in memory.
+	// maxRequestedTxns is the maximum number of requested transaction
+	// hashes held across all peers.  Requests beyond it are dropped rather
+	// than evicting an existing entry.
 	maxRequestedTxns = wire.MaxInvPerMsg
+
+	// maxPeerRequestedBlocks and maxPeerRequestedTxns cap the requests any
+	// one peer may hold.  They are a small share of the global caps so a
+	// peer announcing hashes it never serves cannot take every request
+	// slot and starve announcements from other peers.
+	maxPeerRequestedBlocks = maxRequestedBlocks / 10
+	maxPeerRequestedTxns   = maxRequestedTxns / 10
 
 	// maxRequestedProofs is the maximum number of requested claim or
 	// airdrop proof hashes to store in memory.
@@ -56,6 +65,10 @@ const (
 	// maxStallDuration is the time after which we will disconnect our
 	// current sync peer if we haven't made progress.
 	maxStallDuration = 3 * time.Minute
+
+	// maxRequestDuration is the longest one peer may hold a block or
+	// transaction request without delivering it.
+	maxRequestDuration = 3 * time.Minute
 
 	// stallSampleInterval the interval at which we will check to see if our
 	// sync has stalled.
@@ -176,6 +189,16 @@ type peerSyncState struct {
 	requestedProofs     map[chainhash.Hash]struct{}
 }
 
+// inFlightRequest records which peer owes a requested block or transaction,
+// when it was asked for, and one other announcer that can be asked instead if
+// the owner stays silent.
+type inFlightRequest struct {
+	peer        *peerpkg.Peer
+	requestedAt time.Time
+	backup      *peerpkg.Peer
+	backupType  wire.InvType
+}
+
 type fetchHeadersResult uint8
 
 const (
@@ -229,11 +252,17 @@ type SyncManager struct {
 	quit           chan struct{}
 
 	// These fields should only be accessed from the blockHandler thread
-	rejectedBlocks   map[chainhash.Hash]struct{}
-	rejectedTxns     map[chainhash.Hash]struct{}
-	requestedTxns    map[chainhash.Hash]struct{}
-	requestedBlocks  map[chainhash.Hash]struct{}
-	requestedProofs  map[chainhash.Hash]struct{}
+	rejectedBlocks  map[chainhash.Hash]struct{}
+	rejectedTxns    map[chainhash.Hash]struct{}
+	requestedTxns   map[chainhash.Hash]struct{}
+	requestedBlocks map[chainhash.Hash]struct{}
+	requestedProofs map[chainhash.Hash]struct{}
+	// blockRequests and txRequests hold the owner and age of the entries in
+	// requestedBlocks and requestedTxns.  They are pruned lazily by
+	// expireRequests, so an entry is only meaningful while its hash is in
+	// the matching requested map.
+	blockRequests    map[chainhash.Hash]inFlightRequest
+	txRequests       map[chainhash.Hash]inFlightRequest
 	syncPeer         *peerpkg.Peer
 	peerStates       map[*peerpkg.Peer]*peerSyncState
 	lastProgressTime time.Time
@@ -593,6 +622,7 @@ func (sm *SyncManager) handleStallSample() {
 	if sm.shutdown.Load() != 0 {
 		return
 	}
+	sm.expireRequests(time.Now())
 	for peer, state := range sm.peerStates {
 		if state.requestRetryPending && peer.Connected() {
 			sm.requestQueuedInventory(peer, state)
@@ -626,6 +656,109 @@ func (sm *SyncManager) handleStallSample() {
 
 	disconnectSyncPeer := sm.shouldDCStalledSyncPeer()
 	sm.updateSyncPeer(disconnectSyncPeer)
+}
+
+// expireRequests releases block and transaction requests that their owner has
+// held longer than maxRequestDuration, so a connected peer that never answers
+// cannot pin a hash.  A peer that announced the same hash while it was in
+// flight is asked for it instead.
+func (sm *SyncManager) expireRequests(now time.Time) {
+	retries := make(map[*peerpkg.Peer][]*wire.InvVect)
+	collect := func(info map[chainhash.Hash]inFlightRequest,
+		requested map[chainhash.Hash]struct{}, isBlock bool) {
+
+		for hash, request := range info {
+			if _, ok := requested[hash]; !ok {
+				delete(info, hash)
+				continue
+			}
+			if now.Sub(request.requestedAt) <= maxRequestDuration {
+				continue
+			}
+
+			// A sync peer that is still delivering blocks may take longer
+			// than the timeout to serve a large batch.
+			owner := request.peer
+			if isBlock && owner == sm.syncPeer &&
+				now.Sub(sm.lastProgressTime) <= maxRequestDuration {
+
+				continue
+			}
+
+			delete(info, hash)
+			delete(requested, hash)
+			if state := sm.peerStates[owner]; state != nil {
+				if isBlock {
+					delete(state.requestedBlocks, hash)
+				} else {
+					delete(state.requestedTxns, hash)
+				}
+			}
+			if isBlock && owner == sm.syncPeer {
+				owner.Disconnect()
+			}
+			if request.backup != nil {
+				retries[request.backup] = append(retries[request.backup],
+					wire.NewInvVect(request.backupType, &hash))
+			}
+		}
+	}
+	collect(sm.blockRequests, sm.requestedBlocks, true)
+	collect(sm.txRequests, sm.requestedTxns, false)
+
+	// Inventory learned during IBD is not requested from announcers.
+	if sm.ibdMode {
+		return
+	}
+	for peer, invVects := range retries {
+		state := sm.peerStates[peer]
+		if state == nil || state.requestRetryPending {
+			continue
+		}
+		for _, iv := range invVects {
+			if haveInv, err := sm.haveInventory(iv); err != nil || haveInv {
+				continue
+			}
+			if _, rejected := sm.rejectedTxns[iv.Hash]; rejected &&
+				iv.Type == wire.InvTypeTx {
+
+				continue
+			}
+			state.requestQueue = append(state.requestQueue, iv)
+		}
+		for len(state.requestQueue) > 0 && !state.requestRetryPending {
+			sm.requestQueuedInventory(peer, state)
+		}
+	}
+}
+
+// trackRequest records the owner and age of a newly requested block or
+// transaction.
+func trackRequest(info *map[chainhash.Hash]inFlightRequest,
+	hash chainhash.Hash, peer *peerpkg.Peer) {
+
+	if *info == nil {
+		*info = make(map[chainhash.Hash]inFlightRequest)
+	}
+	(*info)[hash] = inFlightRequest{peer: peer, requestedAt: time.Now()}
+}
+
+// noteBackupAnnouncer remembers peer as a retry source for a request that
+// another peer owns.  A backup that has since disconnected is replaced.
+func (sm *SyncManager) noteBackupAnnouncer(
+	info map[chainhash.Hash]inFlightRequest, iv *wire.InvVect,
+	peer *peerpkg.Peer) {
+
+	request, ok := info[iv.Hash]
+	if !ok || request.peer == peer {
+		return
+	}
+	if request.backup != nil && sm.peerStates[request.backup] != nil {
+		return
+	}
+	request.backup = peer
+	request.backupType = iv.Type
+	info[iv.Hash] = request
 }
 
 // shouldDCStalledSyncPeer determines whether or not we should disconnect a
@@ -1200,6 +1333,7 @@ func (sm *SyncManager) buildBlockRequest(peer *peerpkg.Peer) *wire.HnsMsgGetData
 
 			sm.requestedBlocks[*hash] = struct{}{}
 			peerState.requestedBlocks[*hash] = struct{}{}
+			trackRequest(&sm.blockRequests, *hash, peer)
 
 			gdmsg.AddInvVect(iv)
 			numRequested++
@@ -1604,11 +1738,22 @@ func (sm *SyncManager) requestQueuedInventory(peer *peerpkg.Peer,
 			// Request the block if there is not already a pending
 			// request.
 			if _, exists := sm.requestedBlocks[iv.Hash]; !exists {
-				limitAdd(sm.requestedBlocks, iv.Hash, maxRequestedBlocks)
-				limitAdd(state.requestedBlocks, iv.Hash, maxRequestedBlocks)
+				// Never evict: the peer map must stay a superset of the
+				// global entries it owns so that its disconnect releases
+				// them all.
+				if len(state.requestedBlocks) >= maxPeerRequestedBlocks ||
+					len(sm.requestedBlocks) >= maxRequestedBlocks {
+
+					continue
+				}
+				sm.requestedBlocks[iv.Hash] = struct{}{}
+				state.requestedBlocks[iv.Hash] = struct{}{}
+				trackRequest(&sm.blockRequests, iv.Hash, peer)
 
 				gdmsg.AddInvVect(iv)
 				numRequested++
+			} else {
+				sm.noteBackupAnnouncer(sm.blockRequests, iv, peer)
 			}
 
 		case wire.InvTypeWitnessTx:
@@ -1617,11 +1762,19 @@ func (sm *SyncManager) requestQueuedInventory(peer *peerpkg.Peer,
 			// Request the transaction if there is not already a
 			// pending request.
 			if _, exists := sm.requestedTxns[iv.Hash]; !exists {
-				limitAdd(sm.requestedTxns, iv.Hash, maxRequestedTxns)
-				limitAdd(state.requestedTxns, iv.Hash, maxRequestedTxns)
+				if len(state.requestedTxns) >= maxPeerRequestedTxns ||
+					len(sm.requestedTxns) >= maxRequestedTxns {
+
+					continue
+				}
+				sm.requestedTxns[iv.Hash] = struct{}{}
+				state.requestedTxns[iv.Hash] = struct{}{}
+				trackRequest(&sm.txRequests, iv.Hash, peer)
 
 				gdmsg.AddInvVect(iv)
 				numRequested++
+			} else {
+				sm.noteBackupAnnouncer(sm.txRequests, iv, peer)
 			}
 
 		case wire.InvTypeClaim:
