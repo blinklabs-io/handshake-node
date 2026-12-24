@@ -277,9 +277,10 @@ type server struct {
 	banPeers             chan *serverPeer
 	query                chan any
 	relayInv             chan relayMsg
-	relayBlocksMu        sync.Mutex
-	relayBlocks          []relayMsg
-	relayBlocksSending   bool
+	relayRetainedMu      sync.Mutex
+	relayRetained        []relayMsg
+	relayRetainedSet     map[wire.InvVect]struct{}
+	relayRetainedSending bool
 	broadcast            chan broadcastMsg
 	peerHeightsUpdate    chan updatePeerHeightsMsg
 	wg                   sync.WaitGroup
@@ -2599,22 +2600,36 @@ func (s *server) BanPeer(sp *serverPeer) {
 }
 
 // RelayInventory queues inventory for connected peers that do not already
-// know it. Block announcements are preserved in order, while transaction
-// announcements are dropped when the relay queue is full.
+// know it. Block, claim and airdrop announcements are retained and sent in
+// order. Transaction announcements are dropped when the relay queue is full:
+// transactions submitted over RPC are registered for rebroadcast and are
+// announced again on its next pass, but transactions accepted from peers are
+// not, so a dropped announcement for one of those is not retried.
 func (s *server) RelayInventory(invVect *wire.InvVect, data any) {
 	// The peer handler can wait on the sync manager while the sync manager
 	// relays inventory, so a full queue must never block the caller.
 	msg := relayMsg{invVect: invVect, data: data}
-	if invVect.Type == wire.InvTypeBlock ||
-		invVect.Type == wire.InvTypeWitnessBlock {
+	switch invVect.Type {
+	case wire.InvTypeBlock, wire.InvTypeWitnessBlock,
+		wire.InvTypeClaim, wire.InvTypeAirDrop:
 
-		s.relayBlocksMu.Lock()
-		s.relayBlocks = append(s.relayBlocks, msg)
-		if !s.relayBlocksSending {
-			s.relayBlocksSending = true
-			go s.sendRelayBlocks()
+		s.relayRetainedMu.Lock()
+		// A peer may resend a proof that is already pending; queueing it
+		// again would only grow the queue while the peer handler is busy.
+		if _, pending := s.relayRetainedSet[*invVect]; pending {
+			s.relayRetainedMu.Unlock()
+			return
 		}
-		s.relayBlocksMu.Unlock()
+		if s.relayRetainedSet == nil {
+			s.relayRetainedSet = make(map[wire.InvVect]struct{})
+		}
+		s.relayRetainedSet[*invVect] = struct{}{}
+		s.relayRetained = append(s.relayRetained, msg)
+		if !s.relayRetainedSending {
+			s.relayRetainedSending = true
+			go s.sendRetainedRelay()
+		}
+		s.relayRetainedMu.Unlock()
 		return
 	}
 
@@ -2624,35 +2639,38 @@ func (s *server) RelayInventory(invVect *wire.InvVect, data any) {
 	}
 }
 
-// sendRelayBlocks delivers queued block announcements to the peer handler
-// through a single sender. A block can be known only to this node, so it is
-// retained rather than dropped, and one sender keeps a child from passing its
-// parent, which header-preferring peers would reject.
-func (s *server) sendRelayBlocks() {
+// sendRetainedRelay delivers retained announcements to the peer handler
+// through a single sender. A block, claim or airdrop can be known only to this
+// node and nothing re-announces it later, so it is retained rather than
+// dropped. One sender keeps a child block from passing its parent, which
+// header-preferring peers would reject.
+func (s *server) sendRetainedRelay() {
 	for {
-		s.relayBlocksMu.Lock()
-		if len(s.relayBlocks) == 0 {
-			s.relayBlocksSending = false
-			s.relayBlocksMu.Unlock()
+		s.relayRetainedMu.Lock()
+		if len(s.relayRetained) == 0 {
+			s.relayRetainedSending = false
+			s.relayRetainedMu.Unlock()
 			return
 		}
-		msg := s.relayBlocks[0]
-		s.relayBlocksMu.Unlock()
+		msg := s.relayRetained[0]
+		s.relayRetainedMu.Unlock()
 
 		select {
 		case s.relayInv <- msg:
 		case <-s.quit:
-			s.relayBlocksMu.Lock()
-			s.relayBlocks = nil
-			s.relayBlocksSending = false
-			s.relayBlocksMu.Unlock()
+			s.relayRetainedMu.Lock()
+			s.relayRetained = nil
+			s.relayRetainedSet = nil
+			s.relayRetainedSending = false
+			s.relayRetainedMu.Unlock()
 			return
 		}
 
-		s.relayBlocksMu.Lock()
-		s.relayBlocks[0] = relayMsg{}
-		s.relayBlocks = s.relayBlocks[1:]
-		s.relayBlocksMu.Unlock()
+		s.relayRetainedMu.Lock()
+		delete(s.relayRetainedSet, *msg.invVect)
+		s.relayRetained[0] = relayMsg{}
+		s.relayRetained = s.relayRetained[1:]
+		s.relayRetainedMu.Unlock()
 	}
 }
 

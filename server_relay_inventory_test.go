@@ -130,8 +130,78 @@ func TestRelayInventoryBlockSenderStopsOnQuit(t *testing.T) {
 
 	close(s.quit)
 	require.Eventually(t, func() bool {
-		s.relayBlocksMu.Lock()
-		defer s.relayBlocksMu.Unlock()
-		return !s.relayBlocksSending
+		s.relayRetainedMu.Lock()
+		defer s.relayRetainedMu.Unlock()
+		return !s.relayRetainedSending && len(s.relayRetained) == 0
 	}, 5*time.Second, 5*time.Millisecond)
+}
+
+// TestRelayInventoryKeepsProofsWhenQueueFull checks that accepted claim and
+// airdrop proofs are still announced after the peer handler drains a
+// saturated queue. Neither is registered for rebroadcast, so a dropped
+// announcement would never be retried.
+func TestRelayInventoryKeepsProofsWhenQueueFull(t *testing.T) {
+	t.Parallel()
+
+	for _, invType := range []wire.InvType{wire.InvTypeClaim, wire.InvTypeAirDrop} {
+		t.Run(invType.String(), func(t *testing.T) {
+			t.Parallel()
+
+			s := &server{
+				relayInv: make(chan relayMsg, 1),
+				quit:     make(chan struct{}),
+			}
+			defer close(s.quit)
+			firstHash := chainhash.Hash{0x6a}
+			first := wire.NewInvVect(wire.InvTypeTx, &firstHash)
+			s.RelayInventory(first, nil)
+
+			proofHash := chainhash.Hash{0x6b}
+			proof := wire.NewInvVect(invType, &proofHash)
+			returnsWithin(t, "proof relay blocked the caller", func() {
+				s.RelayInventory(proof, nil)
+			})
+
+			require.Equal(t, first, recvRelay(t, s, "first item lost").invVect)
+			require.Equal(t, proof, recvRelay(t, s,
+				"proof announcement was lost after the queue drained").invVect)
+		})
+	}
+}
+
+// TestRelayInventorySkipsPendingDuplicate checks that announcing inventory
+// that is already waiting in the retained queue does not queue it again.
+func TestRelayInventorySkipsPendingDuplicate(t *testing.T) {
+	t.Parallel()
+
+	s := &server{
+		relayInv: make(chan relayMsg, 1),
+		quit:     make(chan struct{}),
+	}
+	defer close(s.quit)
+	firstHash := chainhash.Hash{0x6c}
+	s.RelayInventory(wire.NewInvVect(wire.InvTypeTx, &firstHash), nil)
+
+	proofHash := chainhash.Hash{0x6d}
+	for range 3 {
+		s.RelayInventory(wire.NewInvVect(wire.InvTypeClaim, &proofHash), nil)
+	}
+	s.relayRetainedMu.Lock()
+	pending := len(s.relayRetained)
+	s.relayRetainedMu.Unlock()
+	require.Equal(t, 1, pending, "a pending announcement was queued again")
+
+	recvRelay(t, s, "first item lost")
+	require.Equal(t, proofHash, recvRelay(t, s,
+		"proof announcement was not sent").invVect.Hash)
+
+	// Once sent, the same inventory can be announced again.
+	require.Eventually(t, func() bool {
+		s.relayRetainedMu.Lock()
+		defer s.relayRetainedMu.Unlock()
+		return !s.relayRetainedSending
+	}, 5*time.Second, 5*time.Millisecond)
+	s.RelayInventory(wire.NewInvVect(wire.InvTypeClaim, &proofHash), nil)
+	require.Equal(t, proofHash, recvRelay(t, s,
+		"proof could not be announced again after it was sent").invVect.Hash)
 }
