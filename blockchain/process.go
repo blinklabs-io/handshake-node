@@ -5,6 +5,7 @@
 package blockchain
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -80,12 +81,17 @@ func (b *BlockChain) blockExists(hash *chainhash.Hash) (bool, error) {
 // The flags do not modify the behavior of this function directly, however they
 // are needed to pass along to maybeAcceptBlock.
 //
+// An orphan that fails a consensus rule does not stop processing of its
+// siblings.  The first such rule error is returned once all reachable orphans
+// have been processed.  Any other error is returned immediately.
+//
 // This function MUST be called with the chain state lock held (for writes).
 func (b *BlockChain) processOrphans(hash *chainhash.Hash, flags BehaviorFlags) error {
 	// Start with processing at least the passed hash.  Leave a little room
 	// for additional orphan blocks that need to be processed without
 	// needing to grow the array in the common case.
 	processHashes := make([]*chainhash.Hash, 0, 10)
+	var firstErr error
 	processHashes = append(processHashes, hash)
 	for len(processHashes) > 0 {
 		// Pop the first hash to process from the slice.
@@ -118,7 +124,17 @@ func (b *BlockChain) processOrphans(hash *chainhash.Hash, flags BehaviorFlags) e
 			// Potentially accept the block into the block chain.
 			_, err := b.maybeAcceptBlock(orphan.block, flags)
 			if err != nil {
-				return err
+				if !errors.As(err, new(RuleError)) {
+					return err
+				}
+
+				// A rule violation in one orphan does not
+				// affect its siblings, so keep processing them
+				// and report the first violation afterwards.
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
 			}
 
 			// Add this block to the list of blocks to process so
@@ -127,7 +143,7 @@ func (b *BlockChain) processOrphans(hash *chainhash.Hash, flags BehaviorFlags) e
 			processHashes = append(processHashes, orphanHash)
 		}
 	}
-	return nil
+	return firstErr
 }
 
 // ProcessBlock is the main workhorse for handling insertion of new blocks into
