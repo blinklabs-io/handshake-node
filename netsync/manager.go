@@ -42,14 +42,21 @@ const (
 	maxRejectedBlocks = wire.MaxInvPerMsg
 
 	// maxRequestedBlocks is the maximum number of requested block hashes
-	// held globally and by any one peer.  Requests beyond it are dropped
-	// rather than evicting an existing entry.
+	// held across all peers.  Requests beyond it are dropped rather than
+	// evicting an existing entry.
 	maxRequestedBlocks = wire.MaxInvPerMsg
 
 	// maxRequestedTxns is the maximum number of requested transaction
-	// hashes held globally and by any one peer.  Requests beyond it are
-	// dropped rather than evicting an existing entry.
+	// hashes held across all peers.  Requests beyond it are dropped rather
+	// than evicting an existing entry.
 	maxRequestedTxns = wire.MaxInvPerMsg
+
+	// maxPeerRequestedBlocks and maxPeerRequestedTxns cap the requests any
+	// one peer may hold.  They are a small share of the global caps so a
+	// peer announcing hashes it never serves cannot take every request
+	// slot and starve announcements from other peers.
+	maxPeerRequestedBlocks = maxRequestedBlocks / 10
+	maxPeerRequestedTxns   = maxRequestedTxns / 10
 
 	// maxRequestedProofs is the maximum number of requested claim or
 	// airdrop proof hashes to store in memory.
@@ -1734,7 +1741,7 @@ func (sm *SyncManager) requestQueuedInventory(peer *peerpkg.Peer,
 				// Never evict: the peer map must stay a superset of the
 				// global entries it owns so that its disconnect releases
 				// them all.
-				if len(state.requestedBlocks) >= maxRequestedBlocks ||
+				if len(state.requestedBlocks) >= maxPeerRequestedBlocks ||
 					len(sm.requestedBlocks) >= maxRequestedBlocks {
 
 					continue
@@ -1755,7 +1762,7 @@ func (sm *SyncManager) requestQueuedInventory(peer *peerpkg.Peer,
 			// Request the transaction if there is not already a
 			// pending request.
 			if _, exists := sm.requestedTxns[iv.Hash]; !exists {
-				if len(state.requestedTxns) >= maxRequestedTxns ||
+				if len(state.requestedTxns) >= maxPeerRequestedTxns ||
 					len(sm.requestedTxns) >= maxRequestedTxns {
 
 					continue
