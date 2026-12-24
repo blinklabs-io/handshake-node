@@ -2318,3 +2318,62 @@ func TestGetTxSpendingPrevOut(t *testing.T) {
 	require.NoError(err)
 	require.Equal(expectedResults, results)
 }
+
+func TestHandleGetBlockNilVerbosityUsesDefault(t *testing.T) {
+	t.Parallel()
+
+	blockchain.DisableLog()
+	database.UseLogger(btclog.Disabled)
+
+	params := chaincfg.RegressionNetParams
+	params.Checkpoints = nil
+	db, err := database.Create("ffldb", filepath.Join(t.TempDir(), "ffldb"),
+		params.Net)
+	if err != nil {
+		t.Fatalf("database.Create: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	chain, err := blockchain.New(&blockchain.Config{
+		DB:          db,
+		ChainParams: &params,
+		TimeSource:  blockchain.NewMedianTime(),
+		SigCache:    txscript.NewSigCache(1000),
+	})
+	if err != nil {
+		t.Fatalf("blockchain.New: %v", err)
+	}
+	server := &rpcServer{cfg: rpcserverConfig{
+		DB:          db,
+		Chain:       chain,
+		ChainParams: &params,
+	}}
+	genesis := params.GenesisHash.String()
+
+	// A JSON null verbosity decodes to a nil pointer.
+	cmd, err := hnsjson.UnmarshalCmd(&hnsjson.Request{
+		Jsonrpc: "1.0",
+		Method:  "getblock",
+		Params:  []json.RawMessage{json.RawMessage(`"` + genesis + `"`), json.RawMessage(`null`)},
+		ID:      1,
+	})
+	if err != nil {
+		t.Fatalf("UnmarshalCmd: %v", err)
+	}
+	cmds := map[string]*hnsjson.GetBlockCmd{
+		"null verbosity":   cmd.(*hnsjson.GetBlockCmd),
+		"absent verbosity": hnsjson.NewGetBlockCmd(genesis, nil),
+	}
+	for name, c := range cmds {
+		reply, err := handleGetBlock(server, c, nil)
+		if err != nil {
+			t.Fatalf("%s: handleGetBlock: %v", name, err)
+		}
+		verbose, ok := reply.(hnsjson.GetBlockVerboseResult)
+		if !ok {
+			t.Fatalf("%s: reply type %T, want GetBlockVerboseResult", name, reply)
+		}
+		if len(verbose.Tx) == 0 {
+			t.Fatalf("%s: default verbosity should list txids", name)
+		}
+	}
+}
