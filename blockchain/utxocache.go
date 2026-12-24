@@ -16,12 +16,13 @@ import (
 	"github.com/blinklabs-io/handshake-node/wire"
 )
 
-// mapSlice is a slice of maps for utxo entries.  The slice of maps are needed to
-// guarantee that the map will only take up N amount of bytes.  As of v1.20, the
-// go runtime will allocate 2^N + few extra buckets, meaning that for large N, we'll
-// allocate a lot of extra memory if the amount of entries goes over the previously
-// allocated buckets.  A slice of maps allows us to have a better control of how much
-// total memory gets allocated by all the maps.
+// mapSlice is a slice of maps for utxo entries.  Planned maps are sized to fit
+// the estimated cache budget.  As of v1.20, the go runtime will allocate 2^N +
+// few extra buckets, meaning that for large N, we'll allocate a lot of extra
+// memory if a map grows past its previously allocated buckets, so a planned map
+// never grows.  One overflow map holds the entries added after the budget is
+// exhausted until the next flush, so the cost of a lookup does not grow with
+// each over-budget entry.
 type mapSlice struct {
 	// mtx protects against concurrent access for the map slice.
 	mtx sync.Mutex
@@ -29,7 +30,8 @@ type mapSlice struct {
 	// maps are the underlying maps in the slice of maps.
 	maps []map[wire.OutPoint]*UtxoEntry
 
-	// maxEntries is the maximum amount of elements that the map is allocated for.
+	// maxEntries limits each planned map.  Zero marks the unbounded overflow
+	// map, which is dropped at the next flush.
 	maxEntries []int
 
 	// maxTotalMemoryUsage is the maximum memory usage in bytes that the state
@@ -60,7 +62,10 @@ func (ms *mapSlice) size() int {
 	defer ms.mtx.Unlock()
 
 	var size int
-	for _, num := range ms.maxEntries {
+	for i, num := range ms.maxEntries {
+		if num == 0 {
+			num = len(ms.maps[i])
+		}
 		size += calculateRoughMapSize(num, bucketSize)
 	}
 
@@ -111,7 +116,7 @@ func (ms *mapSlice) put(op wire.OutPoint, entry *UtxoEntry, totalEntryMemory uin
 
 	for i, maxNum := range ms.maxEntries {
 		m := ms.maps[i]
-		if len(m) >= maxNum {
+		if maxNum > 0 && len(m) >= maxNum {
 			// Don't try to insert if the map already at max since
 			// that'll force the map to allocate double the memory it's
 			// currently taking up.
@@ -165,12 +170,13 @@ func (ms *mapSlice) makeNewMap(totalEntryMemory uint64) map[wire.OutPoint]*UtxoE
 	}
 
 	// Get a new map that's sized to house inside the leftover memory.  Once
-	// the budget is exhausted, use a bounded chunk so a large block cannot
-	// create one map per output before the next cache flush.  Subtracting 1
-	// from the minimum entry count makes the map allocate half as much total
-	// bytes, which leaves room for the utxo entries themselves.
+	// the budget is exhausted, use a single growable overflow map until the
+	// next flush.  Subtracting 1 from the minimum entry count makes the map
+	// allocate half as much total bytes, which leaves room for the utxo
+	// entries themselves.
 	const overflowMapEntries = 1024
-	numMaxElements := overflowMapEntries
+	numMaxElements := 0
+	capacity := overflowMapEntries
 	if memSize > 0 {
 		maxInt := uint64(^uint(0) >> 1)
 		if memSize > maxInt {
@@ -179,10 +185,11 @@ func (ms *mapSlice) makeNewMap(totalEntryMemory uint64) map[wire.OutPoint]*UtxoE
 		num := calculateMinEntries(int(memSize), bucketSize+avgEntrySize) - 1
 		if num > 0 {
 			numMaxElements = num
+			capacity = num
 		}
 	}
 	ms.maxEntries = append(ms.maxEntries, numMaxElements)
-	ms.maps = append(ms.maps, make(map[wire.OutPoint]*UtxoEntry, numMaxElements))
+	ms.maps = append(ms.maps, make(map[wire.OutPoint]*UtxoEntry, capacity))
 
 	return ms.maps[len(ms.maps)-1]
 }

@@ -153,9 +153,9 @@ func TestFetchUtxoEntryServesDirtyEntries(t *testing.T) {
 	}
 }
 
-// TestMapSliceBudgetExhaustion checks that putting entries after the
-// estimated cache budget is used up neither wraps the budget arithmetic nor
-// creates a map per entry.
+// TestMapSliceBudgetExhaustion checks that entries put after the estimated
+// cache budget is used up share one overflow map, so lookup cost does not
+// grow with the number of over-budget entries, and stay readable.
 func TestMapSliceBudgetExhaustion(t *testing.T) {
 	t.Parallel()
 
@@ -164,16 +164,27 @@ func TestMapSliceBudgetExhaustion(t *testing.T) {
 		maxEntries:          []int{1},
 		maxTotalMemoryUsage: 1,
 	}
-	for i := uint32(0); i < 256; i++ {
+	const count = 10_000
+	for i := uint32(0); i < count; i++ {
 		ms.put(wire.OutPoint{Index: i}, nil, 0)
 	}
-	if got := len(ms.maps); got >= 4 {
-		t.Fatalf("map count after 256 over-budget entries: got %d, want < 4", got)
+	if got := len(ms.maps); got != 2 {
+		t.Fatalf("map count after %d over-budget entries: got %d, want 2",
+			count, got)
 	}
-	for i, maxEntries := range ms.maxEntries {
-		if maxEntries <= 0 {
-			t.Fatalf("map %d has non-positive capacity %d", i, maxEntries)
+	if got := ms.length(); got != count {
+		t.Fatalf("length after %d puts: got %d", count, got)
+	}
+	for i := uint32(0); i < count; i++ {
+		if _, ok := ms.get(wire.OutPoint{Index: i}); !ok {
+			t.Fatalf("entry %d is missing", i)
 		}
+	}
+
+	// A flush keeps only the first, budgeted map.
+	ms.deleteMaps()
+	if got := len(ms.maps); got != 1 {
+		t.Fatalf("map count after deleteMaps: got %d, want 1", got)
 	}
 }
 
