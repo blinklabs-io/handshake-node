@@ -7,6 +7,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -229,9 +230,17 @@ func (ts *wsTestServer) dial(t *testing.T) *websocket.Conn {
 	return conn
 }
 
-// waitDone waits for the server to finish handling a connection.
-func (ts *wsTestServer) waitDone() {
-	<-ts.done
+// waitDone waits for the server to finish handling a connection.  The wait is
+// bounded on the bubble's fake clock so a server that never finishes fails the
+// test legibly instead of deadlocking the bubble.
+func (ts *wsTestServer) waitDone(t *testing.T) {
+	t.Helper()
+
+	select {
+	case <-ts.done:
+	case <-time.After(time.Hour):
+		t.Fatal("websocket handler did not return")
+	}
 }
 
 // TestWebsocketNormalCloseNotLogged checks that a client closing the
@@ -251,7 +260,7 @@ func TestWebsocketNormalCloseNotLogged(t *testing.T) {
 		if err != nil {
 			t.Fatalf("write close frame: %v", err)
 		}
-		ts.waitDone()
+		ts.waitDone(t)
 
 		log := rpcLogFor(conn)
 		if !strings.Contains(log, "Disconnected websocket client") {
@@ -547,6 +556,177 @@ func TestWsClientFullReplyQueueDisconnects(t *testing.T) {
 		if err != ErrClientQuit {
 			t.Fatalf("QueueNotification error = %v, want %v", err,
 				ErrClientQuit)
+		}
+	})
+}
+
+// authenticateRequest returns an authenticate command with the credentials of
+// the websocket test server.
+func authenticateRequest(jsonrpc string) string {
+	return fmt.Sprintf(`{"jsonrpc":%q,"id":1,"method":"authenticate",`+
+		`"params":[%q,%q]}`, jsonrpc, testWSUser, testWSPass)
+}
+
+// malformedRequest returns a request without a method whose ID is a string of
+// idSize bytes.  The server answers it with an error that echoes the ID.
+func malformedRequest(idSize int) string {
+	return fmt.Sprintf(`{"jsonrpc":"1.0","id":"%s","params":[]}`,
+		strings.Repeat("a", idSize))
+}
+
+func sendText(t *testing.T, conn *websocket.Conn, msg string) {
+	t.Helper()
+
+	err := conn.WriteMessage(websocket.TextMessage, []byte(msg))
+	if err != nil {
+		t.Fatalf("write message: %v", err)
+	}
+}
+
+func readReply(t *testing.T, conn *websocket.Conn) string {
+	t.Helper()
+
+	_, msg, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatalf("read reply: %v", err)
+	}
+	return string(msg)
+}
+
+// requireClosed checks that the server closes the connection without sending
+// anything.
+func requireClosed(t *testing.T, ts *wsTestServer, conn *websocket.Conn) {
+	t.Helper()
+
+	ts.waitDone(t)
+	if _, msg, err := conn.ReadMessage(); err == nil {
+		t.Fatalf("unexpected message %q", msg)
+	}
+}
+
+// TestWebsocketUnauthenticatedReadLimit checks that a client that has not
+// authenticated cannot send a message bigger than the unauthenticated limit.
+//
+// Not t.Parallel: the server swaps the package-level cfg.
+func TestWebsocketUnauthenticatedReadLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ts := newWSTestServer(t, false)
+		conn := ts.dial(t)
+
+		// The server stops reading once the message exceeds the limit
+		// and closes the connection, so the write may fail midway.
+		msg := malformedRequest(websocketReadLimitUnauthenticated)
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(msg))
+		requireClosed(t, ts, conn)
+		if log := rpcLogFor(conn); !strings.Contains(log,
+			"read limit exceeded") {
+
+			t.Fatalf("read limit not enforced: %q", log)
+		}
+	})
+}
+
+// TestWebsocketUnauthenticatedMalformedRequest checks that a client that has
+// not authenticated is disconnected without a reply when it sends a request
+// without a method, so it cannot make the server queue replies.
+//
+// Not t.Parallel: the server swaps the package-level cfg.
+func TestWebsocketUnauthenticatedMalformedRequest(t *testing.T) {
+	tests := []struct {
+		name string
+		msg  string
+	}{
+		{name: "single", msg: `{"jsonrpc":"1.0","id":1}`},
+		{name: "batch", msg: `[{"jsonrpc":"2.0","id":1}]`},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ts := newWSTestServer(t, false)
+				conn := ts.dial(t)
+
+				sendText(t, conn, test.msg)
+				requireClosed(t, ts, conn)
+			})
+		})
+	}
+}
+
+// TestWebsocketAuthTimeout checks that a client that does not authenticate is
+// disconnected once the authentication timeout expires.
+//
+// Not t.Parallel: the server swaps the package-level cfg.
+func TestWebsocketAuthTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ts := newWSTestServer(t, false)
+		conn := ts.dial(t)
+
+		start := time.Now()
+		requireClosed(t, ts, conn)
+		if got := time.Since(start); got != websocketAuthTimeout {
+			t.Fatalf("disconnected after %v, want %v", got,
+				websocketAuthTimeout)
+		}
+	})
+}
+
+// TestWebsocketAuthenticate checks that a client that authenticates with the
+// authenticate command, alone or in a batch, stays connected past the
+// authentication timeout and may then send messages bigger than the
+// unauthenticated limit.
+//
+// Not t.Parallel: the server swaps the package-level cfg.
+func TestWebsocketAuthenticate(t *testing.T) {
+	tests := []struct {
+		name string
+		msg  string
+	}{
+		{name: "single", msg: authenticateRequest("1.0")},
+		{name: "batch", msg: "[" + authenticateRequest("2.0") + "]"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ts := newWSTestServer(t, false)
+				conn := ts.dial(t)
+
+				sendText(t, conn, test.msg)
+				if reply := readReply(t, conn); strings.Contains(
+					reply, `"code"`) {
+
+					t.Fatalf("authenticate failed: %s", reply)
+				}
+
+				time.Sleep(2 * websocketAuthTimeout)
+				sendText(t, conn, malformedRequest(1<<20))
+				if reply := readReply(t, conn); !strings.Contains(
+					reply, "Invalid request: malformed") {
+
+					t.Fatalf("unexpected reply: %.100s", reply)
+				}
+			})
+		})
+	}
+}
+
+// TestWebsocketHTTPAuthenticated checks that a client that authenticated
+// during the HTTP upgrade has no authentication timeout and may send messages
+// bigger than the unauthenticated limit right away.
+//
+// Not t.Parallel: the server swaps the package-level cfg.
+func TestWebsocketHTTPAuthenticated(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ts := newWSTestServer(t, true)
+		conn := ts.dial(t)
+
+		time.Sleep(2 * websocketAuthTimeout)
+		sendText(t, conn, malformedRequest(1<<20))
+		if reply := readReply(t, conn); !strings.Contains(reply,
+			"Invalid request: malformed") {
+
+			t.Fatalf("unexpected reply: %.100s", reply)
 		}
 	})
 }
