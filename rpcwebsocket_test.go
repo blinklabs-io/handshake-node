@@ -751,3 +751,50 @@ func TestWebsocketWriteTimeout(t *testing.T) {
 		}
 	})
 }
+
+// TestWebsocketAuthenticatedReadLimit checks that both authentication paths
+// leave the client under the RPC request size limit: an ordinary large message
+// is accepted and one over the limit closes the connection.
+//
+// Not t.Parallel: the server swaps the package-level cfg.
+func TestWebsocketAuthenticatedReadLimit(t *testing.T) {
+	for _, basicAuth := range []bool{false, true} {
+		name := "in-band"
+		if basicAuth {
+			name = "basic"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ts := newWSTestServer(t, basicAuth)
+				conn := ts.dial(t)
+				if !basicAuth {
+					sendText(t, conn, authenticateRequest("1.0"))
+					if reply := readReply(t, conn); strings.Contains(
+						reply, `"code"`) {
+
+						t.Fatalf("authenticate failed: %s", reply)
+					}
+				}
+
+				sendText(t, conn, malformedRequest(1<<20))
+				if reply := readReply(t, conn); !strings.Contains(
+					reply, "Invalid request: malformed") {
+
+					t.Fatalf("unexpected reply: %.100s", reply)
+				}
+
+				oversize := `{"jsonrpc":"1.0","id":1,"params":[],` +
+					`"padding":"` +
+					strings.Repeat("a", maxRPCRequestSize) + `"}`
+				_ = conn.WriteMessage(websocket.TextMessage,
+					[]byte(oversize))
+				requireClosed(t, ts, conn)
+				if log := rpcLogFor(conn); !strings.Contains(log,
+					"read limit exceeded") {
+
+					t.Fatalf("read limit not enforced: %q", log)
+				}
+			})
+		})
+	}
+}
