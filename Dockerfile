@@ -1,4 +1,4 @@
-FROM ghcr.io/blinklabs-io/go:1.27.4-1@sha256:53a984fecb32c7da136bf0a9cf1d36f4cb4ee45f928cfb61bc9ef8623728537f AS build
+FROM ghcr.io/blinklabs-io/go:1.27.5-1@sha256:db1b40150532f37483a2526f39b1d06c101de713a00987b26ac5b6a6a61b648d AS build
 
 ARG VERSION
 ARG COMMIT_HASH
@@ -9,7 +9,7 @@ WORKDIR /code
 COPY . .
 RUN GOBIN=/out make release-install
 
-FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 
 ARG VERSION
 ARG COMMIT_HASH
@@ -20,14 +20,18 @@ LABEL org.opencontainers.image.title="handshake-node" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${COMMIT_HASH}"
 
-# The base image predates openssl 3.5.8-r0, which fixes CVE-2026-14456.
-RUN apk add --no-cache "libcrypto3>=3.5.8-r0" "libssl3>=3.5.8-r0"
-
+# Create the account before upgrading packages: package install scripts also
+# allocate system IDs (busybox's klogd takes the first free ones), and the data
+# volume's ownership depends on handshake keeping uid 100 and gid 101.
 RUN addgroup -S -g 101 handshake && \
     adduser -S -u 100 -G handshake -h /home/handshake handshake && \
     mkdir -p /data && \
     ln -s /data /home/handshake/.handshake-node && \
     chown handshake:handshake /data
+
+# Alpine publishes package fixes before it rebuilds the base image, so upgrade
+# installed packages at build time rather than pinning each fixed version.
+RUN apk upgrade --no-cache
 
 COPY --from=build /out/handshake-node /out/hnsctl /bin/
 
