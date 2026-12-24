@@ -223,6 +223,11 @@ type utxoCache struct {
 	// Below fields are used to indicate when the last flush happened.
 	lastFlushHash chainhash.Hash
 	lastFlushTime time.Time
+
+	// flushPending and flushHash record a flush whose database writes have
+	// been issued but whose transaction has not yet committed.
+	flushPending bool
+	flushHash    chainhash.Hash
 }
 
 // newUtxoCache initiates a new utxo cache instance with its memory usage limited
@@ -526,11 +531,8 @@ func (s *utxoCache) writeCache(dbTx database.Tx, bestState *BestState) error {
 				}
 			}
 
-			delete(s.cachedEntries.maps[i], outpoint)
 		}
 	}
-	s.cachedEntries.deleteMaps()
-	s.totalEntryMemory = 0
 
 	// When done, store the best state hash in the database to indicate the state
 	// is consistent until that hash.
@@ -539,16 +541,56 @@ func (s *utxoCache) writeCache(dbTx database.Tx, bestState *BestState) error {
 		return err
 	}
 
-	// The best state is the new last flush hash.
-	s.lastFlushHash = bestState.Hash
-	s.lastFlushTime = time.Now()
+	// Keep every entry cached until the surrounding transaction commits: if
+	// it rolls back, the database lacks these writes and the cache is the
+	// only copy.
+	s.flushPending = true
+	s.flushHash = bestState.Hash
 
 	return nil
 }
 
-// flush flushes the UTXO state to the database if a flush is needed with the given flush mode.
+// finishFlush completes a flush started by writeCache.  It evicts the cache
+// and records the flush only when the database transaction committed, so a
+// failed commit leaves the cache holding every unflushed entry.  A no-op when
+// no flush is pending.
+//
+// This function MUST be called with the chain state lock held (for writes),
+// which also keeps the cache from changing between flush and this call.
+func (s *utxoCache) finishFlush(err error) {
+	if !s.flushPending {
+		return
+	}
+	s.flushPending = false
+	if err != nil {
+		return
+	}
+
+	for _, m := range s.cachedEntries.maps {
+		clear(m)
+	}
+	s.cachedEntries.deleteMaps()
+	s.totalEntryMemory = 0
+
+	s.lastFlushHash = s.flushHash
+	s.lastFlushTime = time.Now()
+}
+
+// updateWithUtxoFlush runs fn in a database update transaction and then
+// completes any UTXO cache flush fn started.  Every transaction that calls
+// utxoCache.flush must go through it.
 //
 // This function MUST be called with the chain state lock held (for writes).
+func (b *BlockChain) updateWithUtxoFlush(fn func(database.Tx) error) error {
+	err := b.db.Update(fn)
+	b.utxoCache.finishFlush(err)
+	return err
+}
+
+// flush flushes the UTXO state to the database if a flush is needed with the given flush mode.
+//
+// This function MUST be called with the chain state lock held (for writes), and
+// dbTx must come from updateWithUtxoFlush so that eviction follows the commit.
 func (s *utxoCache) flush(dbTx database.Tx, mode FlushMode, bestState *BestState) error {
 	var threshold uint64
 	switch mode {
@@ -593,7 +635,7 @@ func (b *BlockChain) FlushUtxoCache(mode FlushMode) error {
 	b.chainLock.Lock()
 	defer b.chainLock.Unlock()
 
-	return b.db.Update(func(dbTx database.Tx) error {
+	return b.updateWithUtxoFlush(func(dbTx database.Tx) error {
 		return b.utxoCache.flush(dbTx, mode, b.BestSnapshot())
 	})
 }
@@ -701,7 +743,7 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 
 		// Flush the utxo cache if needed.  This will in turn update the
 		// consistent state to this block.
-		err = s.db.Update(func(dbTx database.Tx) error {
+		err = b.updateWithUtxoFlush(func(dbTx database.Tx) error {
 			return s.flush(dbTx, FlushIfNeeded, &BestState{Hash: node.hash, Height: node.height})
 		})
 		if err != nil {
