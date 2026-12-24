@@ -45,4 +45,4 @@ replace (
 	github.com/blinklabs-io/handshake-node/hnsutil => ./hnsutil
 )
 
-go 1.26.10
+go 1.27.5
