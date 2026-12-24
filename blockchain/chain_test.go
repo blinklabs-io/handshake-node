@@ -12,6 +12,7 @@ import (
 
 	"github.com/blinklabs-io/handshake-node/chaincfg"
 	"github.com/blinklabs-io/handshake-node/chaincfg/chainhash"
+	"github.com/blinklabs-io/handshake-node/database"
 	"github.com/blinklabs-io/handshake-node/hnsutil"
 	"github.com/blinklabs-io/handshake-node/wire"
 )
@@ -1383,4 +1384,65 @@ func TestInvalidateBlockUpdatesBestHeader(t *testing.T) {
 	if !chain.index.NodeStatus(tstTip(sideHeaders)).KnownInvalid() {
 		t.Fatal("side header descendant is not marked invalid")
 	}
+}
+
+// TestDisconnectBlockBestStateWorkSum checks that disconnecting blocks leaves
+// the best state snapshot at the new tip and the persisted chain state carrying
+// the new tip's cumulative work.
+func TestDisconnectBlockBestStateWorkSum(t *testing.T) {
+	// Not t.Parallel: chainSetup teardown removes the shared testdbs root.
+	blocks := loadHandshakeRawBlocks(t, "block_0.raw", "block_1.raw",
+		"block_2.raw", "block_3.raw")
+
+	chain, teardown, err := chainSetup("disconnectworksum",
+		&chaincfg.MainNetParams)
+	if err != nil {
+		t.Fatalf("Failed to setup chain instance: %v", err)
+	}
+	defer teardown()
+	chain.TstSetCoinbaseMaturity(1)
+
+	for i := 1; i < len(blocks); i++ {
+		if _, _, err := chain.ProcessBlock(blocks[i], BFNone); err != nil {
+			t.Fatalf("ProcessBlock fail on block %d: %v", i, err)
+		}
+	}
+
+	assertWork := func(label string, wantTip *blockNode) {
+		t.Helper()
+		if got := chain.bestChain.Tip(); got != wantTip {
+			t.Fatalf("%s: tip = %v, want %v", label, got.hash, wantTip.hash)
+		}
+		if got := chain.BestSnapshot().Hash; got != wantTip.hash {
+			t.Fatalf("%s: snapshot hash = %v, want %v", label, got,
+				wantTip.hash)
+		}
+		var dbState bestChainState
+		err := chain.db.View(func(dbTx database.Tx) error {
+			var err error
+			dbState, err = deserializeBestChainState(
+				dbTx.Metadata().Get(chainStateKeyName))
+			return err
+		})
+		if err != nil {
+			t.Fatalf("%s: load persisted state: %v", label, err)
+		}
+		if dbState.hash != wantTip.hash {
+			t.Fatalf("%s: persisted hash = %v, want %v", label,
+				dbState.hash, wantTip.hash)
+		}
+		if dbState.workSum.Cmp(wantTip.workSum) != 0 {
+			t.Fatalf("%s: persisted workSum = %v, want %v", label,
+				dbState.workSum, wantTip.workSum)
+		}
+	}
+
+	tip := chain.bestChain.Tip()
+	assertWork("connected", tip)
+
+	// Invalidating block 2 disconnects blocks 3 and 2.
+	if err := chain.InvalidateBlock(blocks[2].Hash()); err != nil {
+		t.Fatalf("InvalidateBlock: %v", err)
+	}
+	assertWork("after disconnect", chain.index.LookupNode(blocks[1].Hash()))
 }
