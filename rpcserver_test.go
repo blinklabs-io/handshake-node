@@ -40,7 +40,7 @@ import (
 	"github.com/blinklabs-io/handshake-node/txscript"
 	"github.com/blinklabs-io/handshake-node/wire"
 	"github.com/btcsuite/btclog"
-	"github.com/btcsuite/websocket"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 )
 

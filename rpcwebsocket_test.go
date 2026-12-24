@@ -5,11 +5,263 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/blinklabs-io/handshake-node/hnsjson"
+	"github.com/btcsuite/btclog"
+	"github.com/gorilla/websocket"
 )
+
+const (
+	testWSUser = "ws-user"
+	testWSPass = "ws-pass"
+)
+
+// syncBuffer is a bytes.Buffer that server goroutines can log into while a
+// test reads it.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// testRPCLog collects what the RPC server logs during the tests.  TestMain
+// installs it before any test runs: server goroutines read rpcsLog without
+// synchronization, even after their client has shut down, so it must never be
+// reassigned while tests run.
+var testRPCLog = &syncBuffer{}
+
+func TestMain(m *testing.M) {
+	rpcsLog = btclog.NewBackend(testRPCLog).Logger("RPCS")
+	os.Exit(m.Run())
+}
+
+// rpcLogFor returns the lines of testRPCLog about the client connected through
+// conn.  The server logs clients by their address.
+func rpcLogFor(conn *websocket.Conn) string {
+	addr := conn.LocalAddr().String()
+
+	var lines []string
+	for _, line := range strings.Split(testRPCLog.String(), "\n") {
+		if strings.Contains(line, addr) {
+			lines = append(lines, line)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// lastTestClientPort numbers the in-memory connections of the websocket tests
+// so that each has its own client address and rpcLogFor can tell their log
+// lines apart.
+var lastTestClientPort atomic.Int32
+
+// pipeListener is a net.Listener whose connections are in-memory pipes made by
+// its dial method.  Unlike loopback connections, pipes let the websocket tests
+// run in a synctest bubble.
+type pipeListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newPipeListener() *pipeListener {
+	return &pipeListener{
+		conns:  make(chan net.Conn),
+		closed: make(chan struct{}),
+	}
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case conn := <-l.conns:
+		return conn, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}
+}
+
+// dial connects to the listener through an in-memory pipe.  The server sees
+// the connection coming from a distinct client address.
+func (l *pipeListener) dial(ctx context.Context, _, _ string) (net.Conn,
+	error) {
+
+	port := 50000 + int(lastTestClientPort.Add(1))
+	addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}
+
+	server, client := net.Pipe()
+	select {
+	case l.conns <- &addrConn{Conn: server, remoteAddr: addr}:
+		return &addrConn{Conn: client, localAddr: addr}, nil
+	case <-l.closed:
+		_, _ = server.Close(), client.Close()
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		_, _ = server.Close(), client.Close()
+		return nil, ctx.Err()
+	}
+}
+
+// addrConn reports the given local and remote addresses, when set, instead of
+// those of the underlying connection.
+type addrConn struct {
+	net.Conn
+
+	localAddr  net.Addr
+	remoteAddr net.Addr
+}
+
+func (c *addrConn) LocalAddr() net.Addr {
+	if c.localAddr != nil {
+		return c.localAddr
+	}
+	return c.Conn.LocalAddr()
+}
+
+func (c *addrConn) RemoteAddr() net.Addr {
+	if c.remoteAddr != nil {
+		return c.remoteAddr
+	}
+	return c.Conn.RemoteAddr()
+}
+
+// wsTestServer serves the websocket endpoint of an rpcServer that has no chain
+// behind it, which is enough to exercise authentication and request parsing.
+type wsTestServer struct {
+	listener *pipeListener
+
+	// done receives a value each time WebsocketHandler returns.
+	done chan struct{}
+}
+
+// newWSTestServer starts a websocket test server.  When authenticated is set,
+// clients count as having passed HTTP Basic auth during the upgrade; otherwise
+// they must send the authenticate command.
+//
+// It must be called in a synctest bubble so the server runs on the bubble's
+// fake clock and a server that never does what a test waits for deadlocks the
+// bubble, failing the test.  It replaces the package-level cfg, so tests using
+// it must not run in parallel.
+func newWSTestServer(t *testing.T, authenticated bool) *wsTestServer {
+	t.Helper()
+
+	originalCfg := cfg
+	cfg = &config{
+		RPCMaxClients:        defaultMaxRPCClients,
+		RPCMaxWebsockets:     defaultMaxRPCWebsockets,
+		RPCMaxConcurrentReqs: defaultMaxRPCConcurrentReqs,
+	}
+	t.Cleanup(func() { cfg = originalCfg })
+
+	s := &rpcServer{authsha: testRPCAuthHash(testWSUser, testWSPass)}
+	s.ntfnMgr = newWsNotificationManager(s)
+	s.ntfnMgr.Start()
+	t.Cleanup(func() {
+		s.ntfnMgr.Shutdown()
+		s.ntfnMgr.WaitForShutdown()
+	})
+
+	// Hijacked connections are not tracked by the HTTP server, so wait for
+	// the handlers before the config is restored.
+	var handlers sync.WaitGroup
+	t.Cleanup(handlers.Wait)
+
+	done := make(chan struct{}, 16)
+	httpServer := &http.Server{Handler: http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			handlers.Add(1)
+			defer handlers.Done()
+
+			ws, err := wsUpgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			s.WebsocketHandler(ws, r.RemoteAddr, authenticated, true)
+			done <- struct{}{}
+		})}
+	listener := newPipeListener()
+	go func() { _ = httpServer.Serve(listener) }()
+	t.Cleanup(func() { _ = httpServer.Close() })
+
+	return &wsTestServer{listener: listener, done: done}
+}
+
+// dial connects a websocket client to the test server.  The connection is
+// closed when the test ends.
+func (ts *wsTestServer) dial(t *testing.T) *websocket.Conn {
+	t.Helper()
+
+	dialer := websocket.Dialer{NetDialContext: ts.listener.dial}
+	conn, _, err := dialer.Dial("ws://handshake-node/ws", nil)
+	if err != nil {
+		t.Fatalf("dial websocket: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+// waitDone waits for the server to finish handling a connection.
+func (ts *wsTestServer) waitDone() {
+	<-ts.done
+}
+
+// TestWebsocketNormalCloseNotLogged checks that a client closing the
+// connection with a normal close frame is not logged as a receive error.
+//
+// Not t.Parallel: the server swaps the package-level cfg.
+func TestWebsocketNormalCloseNotLogged(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ts := newWSTestServer(t, true)
+		conn := ts.dial(t)
+
+		msg := websocket.FormatCloseMessage(
+			websocket.CloseNormalClosure, "",
+		)
+		err := conn.WriteControl(websocket.CloseMessage, msg,
+			time.Now().Add(time.Second))
+		if err != nil {
+			t.Fatalf("write close frame: %v", err)
+		}
+		ts.waitDone()
+
+		log := rpcLogFor(conn)
+		if !strings.Contains(log, "Disconnected websocket client") {
+			t.Fatalf("client disconnect not logged: %q", log)
+		}
+		if strings.Contains(log, "Websocket receive error") {
+			t.Fatalf("normal close logged as a receive error: %q", log)
+		}
+	})
+}
 
 func TestWsNotificationManagerSendersReturnAfterShutdown(t *testing.T) {
 	manager := newWsNotificationManager(nil)

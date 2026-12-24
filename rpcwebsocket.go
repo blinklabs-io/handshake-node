@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/http"
 	"slices"
 	"sync"
 	"time"
@@ -29,7 +30,7 @@ import (
 	"github.com/blinklabs-io/handshake-node/hnsutil"
 	"github.com/blinklabs-io/handshake-node/txscript"
 	"github.com/blinklabs-io/handshake-node/wire"
-	"github.com/btcsuite/websocket"
+	"github.com/gorilla/websocket"
 )
 
 const (
@@ -40,6 +41,16 @@ const (
 	// independent of the send channel buffer.
 	websocketSendBufferSize = 50
 )
+
+// wsUpgrader upgrades HTTP requests to websocket connections.  Origin checks
+// are left to the RPC authentication, and a failed handshake is answered by
+// the caller rather than by the upgrader.
+var wsUpgrader = websocket.Upgrader{
+	Error: func(http.ResponseWriter, *http.Request, int, error) {},
+	CheckOrigin: func(*http.Request) bool {
+		return true
+	},
+}
 
 type semaphore chan struct{}
 
@@ -1473,6 +1484,13 @@ func (c *wsClient) beginEnqueue() bool {
 	return true
 }
 
+// isNormalWebsocketClose returns whether err is the error a websocket read
+// returns when the peer closes the connection with a normal close frame.
+func isNormalWebsocketClose(err error) bool {
+	return websocket.IsCloseError(err, websocket.CloseNormalClosure,
+		websocket.CloseGoingAway)
+}
+
 // inHandler handles all incoming messages for the websocket connection.  It
 // must be run as a goroutine.
 func (c *wsClient) inHandler() {
@@ -1489,7 +1507,7 @@ out:
 		_, msg, err := c.conn.ReadMessage()
 		if err != nil {
 			// Log the error if it's not due to disconnecting.
-			if err != io.EOF {
+			if err != io.EOF && !isNormalWebsocketClose(err) {
 				rpcsLog.Errorf("Websocket receive error from "+
 					"%s: %v", c.addr, err)
 			}
