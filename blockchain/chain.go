@@ -612,7 +612,7 @@ func (b *BlockChain) connectBlock(node *blockNode, block *hnsutil.Block,
 	)
 
 	// Atomically insert info into the database.
-	err = b.db.Update(func(dbTx database.Tx) error {
+	err = b.updateWithUtxoFlush(func(dbTx database.Tx) error {
 		// If the pruneTarget isn't 0, we should attempt to delete older blocks
 		// from the database.
 		if b.pruneTarget != 0 {
@@ -721,7 +721,7 @@ func (b *BlockChain) connectBlock(node *blockNode, block *hnsutil.Block,
 
 	// Since we may have changed the UTXO cache, we make sure it didn't exceed its
 	// maximum size.  If we're pruned and have flushed already, this will be a no-op.
-	return b.db.Update(func(dbTx database.Tx) error {
+	return b.updateWithUtxoFlush(func(dbTx database.Tx) error {
 		return b.utxoCache.flush(dbTx, FlushIfNeeded, state)
 	})
 }
@@ -768,7 +768,7 @@ func (b *BlockChain) disconnectBlock(node *blockNode, block *hnsutil.Block, view
 	state := newBestState(prevNode, blockSize, blockWeight, numTxns,
 		newTotalTxns, CalcPastMedianTime(prevNode))
 
-	err = b.db.Update(func(dbTx database.Tx) error {
+	err = b.updateWithUtxoFlush(func(dbTx database.Tx) error {
 		// Update best block state.
 		err := dbPutBestState(dbTx, state, prevNode.workSum)
 		if err != nil {
