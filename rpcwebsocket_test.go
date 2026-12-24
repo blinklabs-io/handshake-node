@@ -484,3 +484,69 @@ func TestWsClientServiceRequestLifecycle(t *testing.T) {
 		}
 	})
 }
+
+// newQueueTestConnection returns the server end of an in-memory websocket.
+func newQueueTestConnection(t *testing.T) *websocket.Conn {
+	t.Helper()
+
+	listener := newPipeListener()
+	serverConn := make(chan *websocket.Conn, 1)
+	httpServer := &http.Server{Handler: http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			conn, err := wsUpgrader.Upgrade(w, r, nil)
+			if err == nil {
+				serverConn <- conn
+			}
+		})}
+	go func() { _ = httpServer.Serve(listener) }()
+	t.Cleanup(func() { _ = httpServer.Close() })
+
+	dialer := websocket.Dialer{NetDialContext: listener.dial}
+	clientConn, _, err := dialer.Dial("ws://handshake-node/ws", nil)
+	if err != nil {
+		t.Fatalf("dial websocket: %v", err)
+	}
+	t.Cleanup(func() { _ = clientConn.Close() })
+	return <-serverConn
+}
+
+// TestWsClientFullReplyQueueDisconnects checks that a client whose reply
+// queue is full when a notification arrives is disconnected, rather than
+// holding the notification queue handler and the manager feeding it.
+func TestWsClientFullReplyQueueDisconnects(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		c := &wsClient{
+			conn:     newQueueTestConnection(t),
+			ntfnChan: make(chan []byte, 1),
+			sendChan: make(chan wsResponse, websocketSendBufferSize),
+			quit:     make(chan struct{}),
+		}
+		for range cap(c.sendChan) {
+			c.sendChan <- wsResponse{msg: []byte("unread reply")}
+		}
+		c.wg.Add(1)
+		go c.notificationQueueHandler()
+		t.Cleanup(func() {
+			c.Disconnect()
+			c.wg.Wait()
+		})
+
+		if err := c.QueueNotification([]byte("notification")); err != nil {
+			t.Fatalf("QueueNotification: %v", err)
+		}
+		synctest.Wait()
+
+		select {
+		case <-c.quit:
+		default:
+			t.Fatal("full reply queue did not disconnect the client")
+		}
+		err := c.QueueNotification([]byte("next notification"))
+		if err != ErrClientQuit {
+			t.Fatalf("QueueNotification error = %v, want %v", err,
+				ErrClientQuit)
+		}
+	})
+}
