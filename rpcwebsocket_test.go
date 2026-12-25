@@ -598,10 +598,12 @@ func readReply(t *testing.T, conn *websocket.Conn) string {
 func requireClosed(t *testing.T, ts *wsTestServer, conn *websocket.Conn) {
 	t.Helper()
 
-	ts.waitDone(t)
+	// Read before waiting for shutdown so a queued reply cannot be hidden by
+	// the authentication timeout closing the connection.
 	if _, msg, err := conn.ReadMessage(); err == nil {
 		t.Fatalf("unexpected message %q", msg)
 	}
+	ts.waitDone(t)
 }
 
 // TestWebsocketUnauthenticatedReadLimit checks that a client that has not
