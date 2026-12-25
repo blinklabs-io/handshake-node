@@ -653,6 +653,59 @@ func TestWebsocketUnauthenticatedMalformedRequest(t *testing.T) {
 	}
 }
 
+// TestWebsocketUnauthenticatedNullRequest checks that a null request is
+// rejected without panicking before authentication, including in a batch.
+//
+// Not t.Parallel: the server swaps the package-level cfg.
+func TestWebsocketUnauthenticatedNullRequest(t *testing.T) {
+	for _, msg := range []string{"null", "[null]"} {
+		t.Run(msg, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ts := newWSTestServer(t, false)
+				conn := ts.dial(t)
+
+				sendText(t, conn, msg)
+				requireClosed(t, ts, conn)
+			})
+		})
+	}
+}
+
+// TestWebsocketUnauthenticatedInvalidScriptPubKey checks that invalid
+// registered command parameters are rejected before authentication.
+//
+// Not t.Parallel: the server swaps the package-level cfg.
+func TestWebsocketUnauthenticatedInvalidScriptPubKey(t *testing.T) {
+	request := `{"jsonrpc":"1.0","id":1,"method":"importmulti",` +
+		`"params":[[{"scriptPubKey":{}}]]}`
+	for _, msg := range []string{request, "[" + request + "]"} {
+		t.Run(msg, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ts := newWSTestServer(t, false)
+				conn := ts.dial(t)
+
+				sendText(t, conn, msg)
+				requireClosed(t, ts, conn)
+			})
+		})
+	}
+}
+
+// TestWebsocketUnauthenticatedNullTemplate checks the getblocktemplate
+// null-parameter path through command parsing.
+//
+// Not t.Parallel: the server swaps the package-level cfg.
+func TestWebsocketUnauthenticatedNullTemplate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ts := newWSTestServer(t, false)
+		conn := ts.dial(t)
+
+		sendText(t, conn, `{"jsonrpc":"1.0","id":1,`+
+			`"method":"getblocktemplate","params":[null]}`)
+		requireClosed(t, ts, conn)
+	})
+}
+
 // TestWebsocketAuthTimeout checks that a client that does not authenticate is
 // disconnected once the authentication timeout expires.
 //
