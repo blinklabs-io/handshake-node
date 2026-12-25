@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/btcsuite/websocket"
+
+	"github.com/blinklabs-io/handshake-node/internal/socks/sockstest"
 )
 
 // TestDialThroughProxy checks that the websocket connection is made through
@@ -28,7 +30,7 @@ func TestDialThroughProxy(t *testing.T) {
 		}))
 	defer srv.Close()
 
-	proxyAddr, requests := startTestSOCKS5(t, true)
+	proxyAddr, requests := sockstest.Start(t, true)
 	conn, err := dial(&ConnConfig{
 		Host:       strings.TrimPrefix(srv.URL, "http://"),
 		Endpoint:   "ws",
@@ -45,11 +47,11 @@ func TestDialThroughProxy(t *testing.T) {
 	defer func() { _ = conn.Close() }()
 
 	req := <-requests
-	if req.user != "user" || req.pass != "pass" {
+	if req.User != "user" || req.Pass != "pass" {
 		t.Fatalf("proxy credentials = %q/%q, want user/pass",
-			req.user, req.pass)
+			req.User, req.Pass)
 	}
-	if req.host != "127.0.0.1" {
-		t.Fatalf("proxy destination host = %q, want 127.0.0.1", req.host)
+	if req.Host != "127.0.0.1" {
+		t.Fatalf("proxy destination host = %q, want 127.0.0.1", req.Host)
 	}
 }

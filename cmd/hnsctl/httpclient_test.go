@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/blinklabs-io/handshake-node/internal/socks/sockstest"
 )
 
 // TestNewHTTPClientDialsThroughProxy checks that the RPC HTTP client reaches
@@ -22,7 +24,7 @@ func TestNewHTTPClientDialsThroughProxy(t *testing.T) {
 		}))
 	defer srv.Close()
 
-	proxyAddr, requests := startTestSOCKS5(t, true)
+	proxyAddr, requests := sockstest.Start(t, true)
 	client, err := newHTTPClient(&config{
 		Proxy:     proxyAddr,
 		ProxyUser: "user",
@@ -44,11 +46,11 @@ func TestNewHTTPClientDialsThroughProxy(t *testing.T) {
 	}
 
 	req := <-requests
-	if req.user != "user" || req.pass != "pass" {
+	if req.User != "user" || req.Pass != "pass" {
 		t.Fatalf("proxy credentials = %q/%q, want user/pass",
-			req.user, req.pass)
+			req.User, req.Pass)
 	}
-	if req.host != "127.0.0.1" {
-		t.Fatalf("proxy destination host = %q, want 127.0.0.1", req.host)
+	if req.Host != "127.0.0.1" {
+		t.Fatalf("proxy destination host = %q, want 127.0.0.1", req.Host)
 	}
 }

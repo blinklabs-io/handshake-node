@@ -2,7 +2,8 @@
 // Use of this source code is governed by an ISC
 // license that can be found in the LICENSE file.
 
-package main
+// Package sockstest provides a minimal in-process SOCKS5 proxy for tests.
+package sockstest
 
 import (
 	"io"
@@ -11,16 +12,16 @@ import (
 	"testing"
 )
 
-// socksRequest is what the test SOCKS5 proxy saw from one client.
-type socksRequest struct {
-	user, pass, host string
-	port             int
+// Request is what the test SOCKS5 proxy saw from one client.
+type Request struct {
+	User, Pass, Host string
+	Port             int
 }
 
-// startTestSOCKS5 runs a minimal in-process SOCKS5 proxy that accepts
+// Start runs a minimal in-process SOCKS5 proxy that accepts
 // no-auth or username/password, records each connect request and, when
 // forward is set, relays the connection to the requested destination.
-func startTestSOCKS5(t *testing.T, forward bool) (string, chan socksRequest) {
+func Start(t *testing.T, forward bool) (string, chan Request) {
 	t.Helper()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -29,24 +30,24 @@ func startTestSOCKS5(t *testing.T, forward bool) (string, chan socksRequest) {
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 
-	requests := make(chan socksRequest, 16)
+	requests := make(chan Request, 16)
 	go func() {
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			go serveTestSOCKS5(conn, forward, requests)
+			go serve(conn, forward, requests)
 		}
 	}()
 
 	return ln.Addr().String(), requests
 }
 
-func serveTestSOCKS5(conn net.Conn, forward bool, requests chan socksRequest) {
+func serve(conn net.Conn, forward bool, requests chan Request) {
 	defer func() { _ = conn.Close() }()
 
-	var req socksRequest
+	var req Request
 	b := make([]byte, 262)
 	if _, err := io.ReadFull(conn, b[:2]); err != nil {
 		return
@@ -75,7 +76,7 @@ func serveTestSOCKS5(conn net.Conn, forward bool, requests chan socksRequest) {
 		if _, err := io.ReadFull(conn, pass); err != nil {
 			return
 		}
-		req.user, req.pass = string(user), string(pass)
+		req.User, req.Pass = string(user), string(pass)
 		_, _ = conn.Write([]byte{1, 0})
 	} else {
 		_, _ = conn.Write([]byte{5, 0})
@@ -89,7 +90,7 @@ func serveTestSOCKS5(conn net.Conn, forward bool, requests chan socksRequest) {
 		if _, err := io.ReadFull(conn, b[:4]); err != nil {
 			return
 		}
-		req.host = net.IP(append([]byte(nil), b[:4]...)).String()
+		req.Host = net.IP(append([]byte(nil), b[:4]...)).String()
 	case 3:
 		if _, err := io.ReadFull(conn, b[:1]); err != nil {
 			return
@@ -98,21 +99,21 @@ func serveTestSOCKS5(conn net.Conn, forward bool, requests chan socksRequest) {
 		if _, err := io.ReadFull(conn, host); err != nil {
 			return
 		}
-		req.host = string(host)
+		req.Host = string(host)
 	default:
 		return
 	}
 	if _, err := io.ReadFull(conn, b[:2]); err != nil {
 		return
 	}
-	req.port = int(b[0])<<8 | int(b[1])
+	req.Port = int(b[0])<<8 | int(b[1])
 	requests <- req
 
 	var upstream net.Conn
 	if forward {
 		var err error
-		upstream, err = net.Dial("tcp", net.JoinHostPort(req.host,
-			strconv.Itoa(req.port)))
+		upstream, err = net.Dial("tcp", net.JoinHostPort(req.Host,
+			strconv.Itoa(req.Port)))
 		if err != nil {
 			_, _ = conn.Write([]byte{5, 5, 0, 1, 0, 0, 0, 0, 0, 0})
 			return

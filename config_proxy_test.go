@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"testing"
 	"time"
+
+	"github.com/blinklabs-io/handshake-node/internal/socks/sockstest"
 )
 
 // TestLoadConfigProxyDialers checks, through loadConfig, that the configured
@@ -61,7 +63,7 @@ func TestLoadConfigProxyDialers(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 
-			proxyAddr, requests := startTestSOCKS5(t, false)
+			proxyAddr, requests := sockstest.Start(t, false)
 			cmd := exec.Command(os.Args[0],
 				"-test.run=^TestLoadConfigProxyDialers$")
 			cmd.Env = configTestEnvironment(t.TempDir(),
@@ -74,26 +76,26 @@ func TestLoadConfigProxyDialers(t *testing.T) {
 			first, second := <-requests, <-requests
 			switch mode {
 			case "auth":
-				if first.user != "user" || first.pass != "pass" {
-					t.Fatalf("credentials = %q/%q", first.user, first.pass)
+				if first.User != "user" || first.Pass != "pass" {
+					t.Fatalf("credentials = %q/%q", first.User, first.Pass)
 				}
-				if first.host != "192.0.2.1" || first.port != 12038 {
-					t.Fatalf("destination = %s:%d", first.host, first.port)
+				if first.Host != "192.0.2.1" || first.Port != 12038 {
+					t.Fatalf("destination = %s:%d", first.Host, first.Port)
 				}
 			case "isolation":
-				if first.user == "" || first.pass == "" ||
-					first.user == second.user ||
-					first.pass == second.pass {
+				if first.User == "" || first.Pass == "" ||
+					first.User == second.User ||
+					first.Pass == second.Pass {
 
 					t.Fatalf("isolation credentials not random per "+
 						"connection: %+v %+v", first, second)
 				}
 			case "onion":
-				if first.user != "ouser" || first.pass != "opass" {
-					t.Fatalf("credentials = %q/%q", first.user, first.pass)
+				if first.User != "ouser" || first.Pass != "opass" {
+					t.Fatalf("credentials = %q/%q", first.User, first.Pass)
 				}
-				if first.host != "exampleonionaddress.onion" {
-					t.Fatalf("onion host = %q, want it unresolved", first.host)
+				if first.Host != "exampleonionaddress.onion" {
+					t.Fatalf("onion host = %q, want it unresolved", first.Host)
 				}
 			}
 		})
