@@ -12,6 +12,7 @@ import (
 
 	"github.com/blinklabs-io/handshake-node/chaincfg"
 	"github.com/blinklabs-io/handshake-node/connmgr"
+	"github.com/blinklabs-io/handshake-node/internal/socks"
 	"github.com/blinklabs-io/handshake-node/peer"
 	"github.com/blinklabs-io/handshake-node/wire"
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -352,5 +353,35 @@ func TestNewPeerConfigUsesP2PResourceSettings(t *testing.T) {
 	}
 	if peerCfg.Listeners.OnWriteType == nil {
 		t.Fatal("server peer did not configure allocation-free write metrics")
+	}
+}
+
+// TestIsWhitelistedProxiedAddr checks that a peer reached through a proxy is
+// whitelisted by its own address rather than the proxy's, so whitelisting a
+// local Tor proxy's address does not whitelist every peer behind it. The
+// connection reports the peer as its remote address, which is what
+// outboundPeerConnected passes to isWhitelisted.
+func TestIsWhitelistedProxiedAddr(t *testing.T) {
+	// Not t.Parallel: replaces the package-level cfg.
+	originalCfg := cfg
+	t.Cleanup(func() { cfg = originalCfg })
+
+	_, loopback, err := net.ParseCIDR("127.0.0.0/8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, peers, err := net.ParseCIDR("192.0.2.0/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := &socks.ProxiedAddr{Net: "tcp", Host: "192.0.2.1", Port: 12038}
+
+	cfg = &config{whitelists: []*net.IPNet{loopback}}
+	if isWhitelisted(addr) {
+		t.Fatal("peer whitelisted by the proxy's network")
+	}
+	cfg = &config{whitelists: []*net.IPNet{peers}}
+	if !isWhitelisted(addr) {
+		t.Fatal("peer not whitelisted by its own network")
 	}
 }

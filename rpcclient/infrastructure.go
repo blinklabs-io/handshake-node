@@ -28,7 +28,7 @@ import (
 
 	"github.com/blinklabs-io/handshake-node/chaincfg"
 	"github.com/blinklabs-io/handshake-node/hnsjson"
-	"github.com/btcsuite/go-socks/socks"
+	"github.com/blinklabs-io/handshake-node/internal/socks"
 	"github.com/btcsuite/websocket"
 )
 
