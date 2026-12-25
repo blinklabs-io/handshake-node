@@ -34,6 +34,7 @@ import (
 	"github.com/blinklabs-io/handshake-node/database"
 	"github.com/blinklabs-io/handshake-node/hnsutil"
 	"github.com/blinklabs-io/handshake-node/hnsutil/bloom"
+	"github.com/blinklabs-io/handshake-node/internal/lru"
 	"github.com/blinklabs-io/handshake-node/mempool"
 	"github.com/blinklabs-io/handshake-node/mining"
 	"github.com/blinklabs-io/handshake-node/mining/cpuminer"
@@ -44,7 +45,6 @@ import (
 	"github.com/blinklabs-io/handshake-node/utxorpc"
 	"github.com/blinklabs-io/handshake-node/wire"
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/decred/dcrd/container/lru"
 )
 
 const (
