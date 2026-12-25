@@ -5,6 +5,7 @@
 package blockchain
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -80,6 +81,11 @@ func (b *BlockChain) blockExists(hash *chainhash.Hash) (bool, error) {
 // The flags do not modify the behavior of this function directly, however they
 // are needed to pass along to maybeAcceptBlock.
 //
+// An orphan that fails a consensus rule is dropped and logged, and does not
+// stop processing of its siblings.  The rule error is not returned because
+// the block that was passed in has already been accepted and is valid.  Any
+// other error is returned immediately.
+//
 // This function MUST be called with the chain state lock held (for writes).
 func (b *BlockChain) processOrphans(hash *chainhash.Hash, flags BehaviorFlags) error {
 	// Start with processing at least the passed hash.  Leave a little room
@@ -118,7 +124,16 @@ func (b *BlockChain) processOrphans(hash *chainhash.Hash, flags BehaviorFlags) e
 			// Potentially accept the block into the block chain.
 			_, err := b.maybeAcceptBlock(orphan.block, flags)
 			if err != nil {
-				return err
+				if !errors.As(err, new(RuleError)) {
+					return err
+				}
+
+				// A rule violation in one orphan does not
+				// affect its siblings or the accepted parent,
+				// so drop the orphan and keep processing.
+				log.Warnf("Rejected orphan block %v: %v",
+					orphanHash, err)
+				continue
 			}
 
 			// Add this block to the list of blocks to process so
