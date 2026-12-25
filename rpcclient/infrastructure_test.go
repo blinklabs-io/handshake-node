@@ -185,7 +185,7 @@ func dialStalledServer(t *testing.T, serve func(net.Conn)) error {
 
 	server, client := net.Pipe()
 	go func() {
-		defer server.Close()
+		defer func() { _ = server.Close() }()
 
 		serve(server)
 	}()
@@ -510,4 +510,117 @@ func TestWSReconnectShutdownDuringDialClosesNewConn(t *testing.T) {
 	}
 
 	require.Equal(t, int32(1), connectedCount.Load())
+}
+
+// TestWSReconnectOfflineRequestsNotLeakedOrDuplicated verifies that requests
+// issued while the client is disconnected reach the replacement socket only
+// after the notification state is re-registered, and exactly once each.
+func TestWSReconnectOfflineRequestsNotLeakedOrDuplicated(t *testing.T) {
+	t.Parallel()
+
+	upgrader := websocket.Upgrader{}
+	var connCount atomic.Int32
+	allowUpgrade2 := make(chan struct{})
+	var allowOnce sync.Once
+	allow := func() { allowOnce.Do(func() { close(allowUpgrade2) }) }
+
+	// conn2Reqs receives every request socket 2 reads, in order.
+	conn2Reqs := make(chan hnsjson.Request, 256)
+	srv := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			idx := connCount.Add(1)
+			if idx == 2 {
+				<-allowUpgrade2
+			}
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+
+			for {
+				var req hnsjson.Request
+				if err := conn.ReadJSON(&req); err != nil {
+					return
+				}
+				if idx == 2 {
+					conn2Reqs <- req
+				}
+
+				var result any
+				if req.Method == "getblockcount" {
+					result = int64(77)
+				}
+				raw, err := hnsjson.MarshalResponse(
+					hnsjson.RpcVersion1, req.ID, result,
+					nil,
+				)
+				if err != nil {
+					return
+				}
+				err = conn.WriteMessage(
+					websocket.TextMessage, raw,
+				)
+				if err != nil {
+					return
+				}
+			}
+		},
+	))
+	t.Cleanup(func() {
+		allow()
+		srv.Close()
+	})
+
+	client, err := New(&ConnConfig{
+		Host:       strings.TrimPrefix(srv.URL, "http://"),
+		Endpoint:   "ws",
+		User:       "user",
+		Pass:       "pass",
+		DisableTLS: true,
+	}, &NotificationHandlers{})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		allow()
+		client.Shutdown()
+		client.WaitForShutdown()
+	})
+	require.NoError(t, client.NotifyBlocks())
+
+	// Disconnect socket 1 and wait for its handlers to exit, while the
+	// upgrade of socket 2 is held, so the requests below are issued while
+	// the client is offline.
+	client.Disconnect()
+	client.connWG.Wait()
+
+	const numOffline = 40
+	futures := make([]FutureGetBlockCountResult, numOffline)
+	for i := range futures {
+		futures[i] = client.GetBlockCountAsync()
+	}
+	allow()
+
+	for _, fut := range futures {
+		count, err := fut.Receive()
+		require.NoError(t, err)
+		require.Equal(t, int64(77), count)
+	}
+
+	// Every response has been received, so every request already passed
+	// through conn2Reqs.
+	close(conn2Reqs)
+	var got []hnsjson.Request
+	for req := range conn2Reqs {
+		got = append(got, req)
+	}
+
+	require.Len(t, got, 1+numOffline)
+	require.Equal(t, "notifyblocks", got[0].Method)
+	seen := make(map[any]struct{}, len(got))
+	for i, req := range got {
+		_, dup := seen[req.ID]
+		require.Falsef(t, dup, "duplicate request ID %v at index %d",
+			req.ID, i)
+		seen[req.ID] = struct{}{}
+	}
 }
