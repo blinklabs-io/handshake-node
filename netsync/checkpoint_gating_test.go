@@ -108,6 +108,7 @@ func TestIntermediateCheckpointKeepsHeaderFirstSync(t *testing.T) {
 	blocks := generateTestBlocks(t, &params, 6)
 	params.Checkpoints = []chaincfg.Checkpoint{
 		{Height: 3, Hash: blocks[2].Hash()},
+		{Height: 5, Hash: blocks[4].Hash()},
 		{Height: 6, Hash: blocks[5].Hash()},
 	}
 
@@ -135,15 +136,28 @@ func TestIntermediateCheckpointKeepsHeaderFirstSync(t *testing.T) {
 	require.Empty(t, sm.peerStates[syncPeer].requestQueue)
 	requireGetHeaders(t, remote, &params, *blocks[2].Hash())
 
+	// The next headers can arrive before the blocks through height five.
+	// Connecting that checkpoint must refill the download without more
+	// invs.
 	sm.handleHeadersMsg(&headersMsg{
-		headers: headersFor(t, blocks[3:]...), peer: syncPeer,
+		headers: headersFor(t, blocks[3:5]...), peer: syncPeer,
 	})
-	requireGetData(t, remote, &params,
-		*blocks[3].Hash(), *blocks[4].Hash(), *blocks[5].Hash())
-	for _, block := range blocks[3:] {
+	requireGetData(t, remote, &params, *blocks[3].Hash(), *blocks[4].Hash())
+	sm.handleHeadersMsg(&headersMsg{
+		headers: headersFor(t, blocks[5:]...), peer: syncPeer,
+	})
+	require.Len(t, sm.requestedBlocks, 2,
+		"the last range must wait for the checkpoint at height five")
+
+	for _, block := range blocks[3:5] {
 		sm.handleBlockMsg(&blockMsg{block: block, peer: syncPeer})
 	}
+	require.Contains(t, sm.requestedBlocks, *blocks[5].Hash(),
+		"connecting the checkpoint at height five must refill")
+	requireGetData(t, remote, &params, *blocks[5].Hash())
+	sm.handleBlockMsg(&blockMsg{block: blocks[5], peer: syncPeer})
 	require.Equal(t, int32(6), sm.chain.BestSnapshot().Height)
+	require.False(t, sm.ibdMode)
 }
 
 // TestCheckpointHeaderBatchContinuation verifies that an inventory-driven

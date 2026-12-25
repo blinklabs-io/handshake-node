@@ -1239,6 +1239,18 @@ func (sm *SyncManager) fetchHeaderBlocks(peer *peerpkg.Peer) error {
 			sm.rollbackRequestedInventory(peer, gdmsg.InvVects())
 			return err
 		}
+
+		// Headers can restart a checkpointed download after IBD ended at
+		// an earlier checkpoint.  Resume the block refill loop so the
+		// next range is requested once this one connects.
+		if !sm.ibdMode && (sm.syncPeer == nil || sm.syncPeer == peer) &&
+			sm.findNextHeaderCheckpoint(
+				sm.chain.BestSnapshot().Height) != nil {
+
+			sm.syncPeer = peer
+			sm.ibdMode = true
+			sm.lastProgressTime = time.Now()
+		}
 	}
 	return nil
 }
