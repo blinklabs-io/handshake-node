@@ -168,8 +168,7 @@ func (db *db) finishPendingPruneLocked() error {
 	}
 
 	for _, fileNum := range fileNums {
-		db.store.closeFile(fileNum)
-		if err := db.store.deleteFileFunc(fileNum); err != nil {
+		if err := db.store.closeAndDeleteFile(fileNum); err != nil {
 			return &prunePhysicalCleanupError{err: fmt.Errorf(
 				"failed to delete pruned block file %d: %w", fileNum, err,
 			)}

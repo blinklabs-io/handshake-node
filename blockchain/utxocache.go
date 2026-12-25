@@ -16,12 +16,13 @@ import (
 	"github.com/blinklabs-io/handshake-node/wire"
 )
 
-// mapSlice is a slice of maps for utxo entries.  The slice of maps are needed to
-// guarantee that the map will only take up N amount of bytes.  As of v1.20, the
-// go runtime will allocate 2^N + few extra buckets, meaning that for large N, we'll
-// allocate a lot of extra memory if the amount of entries goes over the previously
-// allocated buckets.  A slice of maps allows us to have a better control of how much
-// total memory gets allocated by all the maps.
+// mapSlice is a slice of maps for utxo entries.  Planned maps are sized to fit
+// the estimated cache budget.  As of v1.20, the go runtime will allocate 2^N +
+// few extra buckets, meaning that for large N, we'll allocate a lot of extra
+// memory if a map grows past its previously allocated buckets, so a planned map
+// never grows.  One overflow map holds the entries added after the budget is
+// exhausted until the next flush, so the cost of a lookup does not grow with
+// each over-budget entry.
 type mapSlice struct {
 	// mtx protects against concurrent access for the map slice.
 	mtx sync.Mutex
@@ -29,7 +30,8 @@ type mapSlice struct {
 	// maps are the underlying maps in the slice of maps.
 	maps []map[wire.OutPoint]*UtxoEntry
 
-	// maxEntries is the maximum amount of elements that the map is allocated for.
+	// maxEntries limits each planned map.  Zero marks the unbounded overflow
+	// map, which is dropped at the next flush.
 	maxEntries []int
 
 	// maxTotalMemoryUsage is the maximum memory usage in bytes that the state
@@ -60,7 +62,10 @@ func (ms *mapSlice) size() int {
 	defer ms.mtx.Unlock()
 
 	var size int
-	for _, num := range ms.maxEntries {
+	for i, num := range ms.maxEntries {
+		if num == 0 {
+			num = len(ms.maps[i])
+		}
 		size += calculateRoughMapSize(num, bucketSize)
 	}
 
@@ -111,7 +116,7 @@ func (ms *mapSlice) put(op wire.OutPoint, entry *UtxoEntry, totalEntryMemory uin
 
 	for i, maxNum := range ms.maxEntries {
 		m := ms.maps[i]
-		if len(m) >= maxNum {
+		if maxNum > 0 && len(m) >= maxNum {
 			// Don't try to insert if the map already at max since
 			// that'll force the map to allocate double the memory it's
 			// currently taking up.
@@ -147,20 +152,44 @@ func (ms *mapSlice) delete(op wire.OutPoint) {
 // This function is NOT safe for concurrent access and must be called with the
 // lock held.
 func (ms *mapSlice) makeNewMap(totalEntryMemory uint64) map[wire.OutPoint]*UtxoEntry {
-	// Get the size of the leftover memory.
-	memSize := ms.maxTotalMemoryUsage - totalEntryMemory
+	// Get the size of the leftover memory.  The estimates can exceed the
+	// budget, so saturate at zero instead of wrapping around.
+	memSize := ms.maxTotalMemoryUsage
+	if totalEntryMemory >= memSize {
+		memSize = 0
+	} else {
+		memSize -= totalEntryMemory
+	}
 	for _, maxNum := range ms.maxEntries {
-		memSize -= uint64(calculateRoughMapSize(maxNum, bucketSize))
+		mapSize := uint64(calculateRoughMapSize(maxNum, bucketSize))
+		if mapSize >= memSize {
+			memSize = 0
+			break
+		}
+		memSize -= mapSize
 	}
 
-	// Get a new map that's sized to house inside the leftover memory.
-	// -1 on the returned value will make the map allocate half as much total
-	// bytes.  This is done to make sure there's still room left for utxo
-	// entries to take up.
-	numMaxElements := calculateMinEntries(int(memSize), bucketSize+avgEntrySize)
-	numMaxElements -= 1
+	// Get a new map that's sized to house inside the leftover memory.  Once
+	// the budget is exhausted, use a single growable overflow map until the
+	// next flush.  Subtracting 1 from the minimum entry count makes the map
+	// allocate half as much total bytes, which leaves room for the utxo
+	// entries themselves.
+	const overflowMapEntries = 1024
+	numMaxElements := 0
+	capacity := overflowMapEntries
+	if memSize > 0 {
+		maxInt := uint64(^uint(0) >> 1)
+		if memSize > maxInt {
+			memSize = maxInt
+		}
+		num := calculateMinEntries(int(memSize), bucketSize+avgEntrySize) - 1
+		if num > 0 {
+			numMaxElements = num
+			capacity = num
+		}
+	}
 	ms.maxEntries = append(ms.maxEntries, numMaxElements)
-	ms.maps = append(ms.maps, make(map[wire.OutPoint]*UtxoEntry, numMaxElements))
+	ms.maps = append(ms.maps, make(map[wire.OutPoint]*UtxoEntry, capacity))
 
 	return ms.maps[len(ms.maps)-1]
 }
@@ -215,14 +244,18 @@ type utxoCache struct {
 
 	// cachedEntries keeps the internal cache of the utxo state.  The tfModified
 	// flag indicates that the state of the entry (potentially) deviates from the
-	// state in the database.  Explicit nil values in the map are used to
-	// indicate that the database does not contain the entry.
+	// state in the database.
 	cachedEntries    mapSlice
 	totalEntryMemory uint64 // Total memory usage in bytes.
 
 	// Below fields are used to indicate when the last flush happened.
 	lastFlushHash chainhash.Hash
 	lastFlushTime time.Time
+
+	// flushPending and flushHash record a flush whose database writes have
+	// been issued but whose transaction has not yet committed.
+	flushPending bool
+	flushHash    chainhash.Hash
 }
 
 // newUtxoCache initiates a new utxo cache instance with its memory usage limited
@@ -313,13 +346,13 @@ func (s *utxoCache) fetchEntries(outpoints []wire.OutPoint) ([]*UtxoEntry, error
 		return nil, err
 	}
 
-	// Add each of the entries to the UTXO cache and update their memory
-	// usage.
-	//
-	// NOTE: When the fetched entry is nil, it is still added to the cache
-	// as a miss; this prevents future lookups to perform the same database
-	// fetch.
+	// Cache only existing outputs.  Transaction inventory lets a remote peer
+	// choose arbitrary outpoints, so caching database misses would let it
+	// fill the cache.
 	for i := range dbEntries {
+		if dbEntries[i] == nil {
+			continue
+		}
 		s.cachedEntries.put(missingOps[i], dbEntries[i], s.totalEntryMemory)
 		s.totalEntryMemory += dbEntries[i].memoryUsage()
 	}
@@ -526,11 +559,8 @@ func (s *utxoCache) writeCache(dbTx database.Tx, bestState *BestState) error {
 				}
 			}
 
-			delete(s.cachedEntries.maps[i], outpoint)
 		}
 	}
-	s.cachedEntries.deleteMaps()
-	s.totalEntryMemory = 0
 
 	// When done, store the best state hash in the database to indicate the state
 	// is consistent until that hash.
@@ -539,16 +569,56 @@ func (s *utxoCache) writeCache(dbTx database.Tx, bestState *BestState) error {
 		return err
 	}
 
-	// The best state is the new last flush hash.
-	s.lastFlushHash = bestState.Hash
-	s.lastFlushTime = time.Now()
+	// Keep every entry cached until the surrounding transaction commits: if
+	// it rolls back, the database lacks these writes and the cache is the
+	// only copy.
+	s.flushPending = true
+	s.flushHash = bestState.Hash
 
 	return nil
 }
 
-// flush flushes the UTXO state to the database if a flush is needed with the given flush mode.
+// finishFlush completes a flush started by writeCache.  It evicts the cache
+// and records the flush only when the database transaction committed, so a
+// failed commit leaves the cache holding every unflushed entry.  A no-op when
+// no flush is pending.
+//
+// This function MUST be called with the chain state lock held (for writes),
+// which also keeps the cache from changing between flush and this call.
+func (s *utxoCache) finishFlush(err error) {
+	if !s.flushPending {
+		return
+	}
+	s.flushPending = false
+	if err != nil {
+		return
+	}
+
+	for _, m := range s.cachedEntries.maps {
+		clear(m)
+	}
+	s.cachedEntries.deleteMaps()
+	s.totalEntryMemory = 0
+
+	s.lastFlushHash = s.flushHash
+	s.lastFlushTime = time.Now()
+}
+
+// updateWithUtxoFlush runs fn in a database update transaction and then
+// completes any UTXO cache flush fn started.  Every transaction that calls
+// utxoCache.flush must go through it.
 //
 // This function MUST be called with the chain state lock held (for writes).
+func (b *BlockChain) updateWithUtxoFlush(fn func(database.Tx) error) error {
+	err := b.db.Update(fn)
+	b.utxoCache.finishFlush(err)
+	return err
+}
+
+// flush flushes the UTXO state to the database if a flush is needed with the given flush mode.
+//
+// This function MUST be called with the chain state lock held (for writes), and
+// dbTx must come from updateWithUtxoFlush so that eviction follows the commit.
 func (s *utxoCache) flush(dbTx database.Tx, mode FlushMode, bestState *BestState) error {
 	var threshold uint64
 	switch mode {
@@ -593,7 +663,7 @@ func (b *BlockChain) FlushUtxoCache(mode FlushMode) error {
 	b.chainLock.Lock()
 	defer b.chainLock.Unlock()
 
-	return b.db.Update(func(dbTx database.Tx) error {
+	return b.updateWithUtxoFlush(func(dbTx database.Tx) error {
 		return b.utxoCache.flush(dbTx, mode, b.BestSnapshot())
 	})
 }
@@ -701,7 +771,7 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 
 		// Flush the utxo cache if needed.  This will in turn update the
 		// consistent state to this block.
-		err = s.db.Update(func(dbTx database.Tx) error {
+		err = b.updateWithUtxoFlush(func(dbTx database.Tx) error {
 			return s.flush(dbTx, FlushIfNeeded, &BestState{Hash: node.hash, Height: node.height})
 		})
 		if err != nil {
