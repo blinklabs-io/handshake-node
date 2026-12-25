@@ -448,7 +448,7 @@ func (c *Client) handleMessage(msg []byte) {
 			return
 		}
 		// Deliver the notification.
-		log.Tracef("Received notification [%s]", in.Method)
+		log.Tracef("Received notification [%q]", in.Method)
 		c.handleNotification(in.rawNotification)
 		return
 	}
@@ -465,12 +465,12 @@ func (c *Client) handleMessage(msg []byte) {
 	}
 
 	id := uint64(*in.ID)
-	log.Tracef("Received response for id %d (result %s)", id, in.Result)
+	log.Tracef("Received response for id %d (result %q)", id, in.Result)
 	request := c.removeRequest(id)
 
 	// Nothing more to do if there is no request associated with this reply.
 	if request == nil || request.responseChan == nil {
-		log.Warnf("Received unexpected reply: %s (id %d)", in.Result,
+		log.Warnf("Received unexpected reply: %q (id %d)", in.Result,
 			id)
 		return
 	}
