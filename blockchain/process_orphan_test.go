@@ -86,12 +86,13 @@ func TestInvalidOrphanDoesNotStrandSiblings(t *testing.T) {
 		require.True(t, isOrphan)
 	}
 
-	// The parent connects and the invalid orphan's rule error is still
-	// reported to the caller.
-	_, _, err = chain.ProcessBlock(parent, BFNone)
-	var ruleErr RuleError
-	require.ErrorAs(t, err, &ruleErr)
-	require.Equal(t, ErrTimeTooOld, ruleErr.ErrorCode)
+	// The parent connects.  The invalid orphan's rule error is not reported
+	// for the parent, which is valid: callers would otherwise treat the
+	// accepted parent as rejected.
+	isMain, isOrphan, err := chain.ProcessBlock(parent, BFNone)
+	require.NoError(t, err)
+	require.True(t, isMain)
+	require.False(t, isOrphan)
 
 	best := chain.BestSnapshot()
 	require.Equal(t, int32(3), best.Height)

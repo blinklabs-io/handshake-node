@@ -81,9 +81,10 @@ func (b *BlockChain) blockExists(hash *chainhash.Hash) (bool, error) {
 // The flags do not modify the behavior of this function directly, however they
 // are needed to pass along to maybeAcceptBlock.
 //
-// An orphan that fails a consensus rule does not stop processing of its
-// siblings.  The first such rule error is returned once all reachable orphans
-// have been processed.  Any other error is returned immediately.
+// An orphan that fails a consensus rule is dropped and logged, and does not
+// stop processing of its siblings.  The rule error is not returned because
+// the block that was passed in has already been accepted and is valid.  Any
+// other error is returned immediately.
 //
 // This function MUST be called with the chain state lock held (for writes).
 func (b *BlockChain) processOrphans(hash *chainhash.Hash, flags BehaviorFlags) error {
@@ -91,7 +92,6 @@ func (b *BlockChain) processOrphans(hash *chainhash.Hash, flags BehaviorFlags) e
 	// for additional orphan blocks that need to be processed without
 	// needing to grow the array in the common case.
 	processHashes := make([]*chainhash.Hash, 0, 10)
-	var firstErr error
 	processHashes = append(processHashes, hash)
 	for len(processHashes) > 0 {
 		// Pop the first hash to process from the slice.
@@ -129,11 +129,10 @@ func (b *BlockChain) processOrphans(hash *chainhash.Hash, flags BehaviorFlags) e
 				}
 
 				// A rule violation in one orphan does not
-				// affect its siblings, so keep processing them
-				// and report the first violation afterwards.
-				if firstErr == nil {
-					firstErr = err
-				}
+				// affect its siblings or the accepted parent,
+				// so drop the orphan and keep processing.
+				log.Warnf("Rejected orphan block %v: %v",
+					orphanHash, err)
 				continue
 			}
 
@@ -143,7 +142,7 @@ func (b *BlockChain) processOrphans(hash *chainhash.Hash, flags BehaviorFlags) e
 			processHashes = append(processHashes, orphanHash)
 		}
 	}
-	return firstErr
+	return nil
 }
 
 // ProcessBlock is the main workhorse for handling insertion of new blocks into
