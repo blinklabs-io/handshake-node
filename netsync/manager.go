@@ -1283,6 +1283,18 @@ func (sm *SyncManager) buildBlockRequest(peer *peerpkg.Peer) *wire.HnsMsgGetData
 	}
 
 	_, bestHeaderHeight := sm.chain.BestHeader()
+
+	// Download through a checkpoint only after the best header chain proves
+	// it, and do not queue blocks beyond that checkpoint in the same batch.
+	checkpoint := sm.findNextHeaderCheckpoint(sm.chain.BestSnapshot().Height)
+	if checkpoint != nil {
+		hash, err := sm.chain.HeaderHashByHeight(checkpoint.Height)
+		if err != nil || !hash.IsEqual(checkpoint.Hash) {
+			return wire.NewHnsMsgGetDataSizeHint(0)
+		}
+		bestHeaderHeight = min(bestHeaderHeight, checkpoint.Height)
+	}
+
 	forkHeight := sm.chain.BestChainHeaderForkHeight()
 	if bestHeaderHeight < forkHeight {
 		// Should never happen but we're guarding against the uint cast
@@ -1414,6 +1426,29 @@ func (sm *SyncManager) handleHeadersMsg(hmsg *headersMsg) {
 				}
 				sm.failActiveQueuedRequest(
 					syncPeer, "continuation getheaders", err, retry,
+				)
+			}
+			return
+		}
+	}
+
+	// Continue a full header batch even when the peer's advertised height is
+	// stale.  Continue from the received branch so a lower-work fork can
+	// advance.  Block requests still wait for the next checkpoint.
+	if numHeaders == wire.MaxBlockHeadersPerMsg {
+		checkpoint := sm.findNextHeaderCheckpoint(
+			sm.chain.BestSnapshot().Height)
+		if checkpoint != nil && bestHeight < checkpoint.Height {
+			lastHash := msg.Headers[numHeaders-1].BlockHash()
+			locator := sm.chain.BlockLocatorFromHash(&lastHash)
+			if err := peer.PushGetHeadersMsg(
+				locator, &zeroHash,
+			); err != nil {
+				retry := func() error {
+					return peer.PushGetHeadersMsg(locator, &zeroHash)
+				}
+				sm.failActiveQueuedRequest(
+					peer, "checkpoint continuation getheaders", err, retry,
 				)
 			}
 			return
@@ -1589,6 +1624,37 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 		return
 	}
 
+	// Until the final checkpoint connects, a block announcement asks for
+	// headers instead of blocks, even if the selected peer ended IBD at an
+	// earlier checkpoint.
+	checkpointPending := sm.findNextHeaderCheckpoint(
+		sm.chain.BestSnapshot().Height) != nil
+	if checkpointPending && !sm.ibdMode {
+		for _, iv := range invVects {
+			if iv.Type != wire.InvTypeBlock &&
+				iv.Type != wire.InvTypeWitnessBlock {
+
+				continue
+			}
+
+			locator, err := sm.chain.LatestBlockLocatorByHeader()
+			if err == nil {
+				if err := peer.PushGetHeadersMsg(
+					locator, &zeroHash,
+				); err != nil {
+					retry := func() error {
+						return peer.PushGetHeadersMsg(locator, &zeroHash)
+					}
+					sm.failActiveQueuedRequest(
+						peer, "checkpoint getheaders", err, retry,
+					)
+					return
+				}
+			}
+			break
+		}
+	}
+
 	// If our chain is current and a peer announces a block we already
 	// know of, then update their current block height.
 	if lastBlock != -1 && sm.current() {
@@ -1619,8 +1685,13 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 		// for the peer.
 		peer.AddKnownInventory(iv)
 
-		// Ignore inventory when we're in the initial block download mode.
-		if sm.ibdMode {
+		// Do not fetch block inventory before the final checkpoint is
+		// connected, even if the selected peer ended IBD at an earlier
+		// one.  Ignore all inventory in the initial block download mode.
+		if sm.ibdMode || checkpointPending &&
+			(iv.Type == wire.InvTypeBlock ||
+				iv.Type == wire.InvTypeWitnessBlock) {
+
 			continue
 		}
 
