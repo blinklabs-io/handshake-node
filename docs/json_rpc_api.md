@@ -183,7 +183,7 @@ the method name for further details such as parameter and return information.
 |17|[getmempoolinfo](#getmempoolinfo)|N|Returns a JSON object containing mempool-related information.|
 |18|[getmininginfo](#getmininginfo)|N|Returns a JSON object containing mining-related information.|
 |19|[getnettotals](#getnettotals)|Y|Returns a JSON object containing network traffic statistics.|
-|20|[getnetworkhashps](#getnetworkhashps)|Y|Returns the estimated network hashes per second for the block heights provided by the parameters.|
+|20|[getnetworkhashps](#getnetworkhashps)|N|Returns the estimated network hashes per second for the block heights provided by the parameters.|
 |21|[getpeerinfo](#getpeerinfo)|N|Returns information about each connected network peer as an array of json objects.|
 |22|[getrawmempool](#getrawmempool)|Y|Returns an array of hashes for all of the transactions currently in the memory pool.|
 |23|[getrawtransaction](#getrawtransaction)|Y|Returns information about a transaction given its hash.|
