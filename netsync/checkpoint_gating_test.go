@@ -200,3 +200,54 @@ func TestCheckpointHeaderBatchContinuation(t *testing.T) {
 	})
 	require.Contains(t, sm.requestedBlocks, *fork[1].Hash())
 }
+
+// TestHeaderBatchCrossesCheckpoint verifies that a peer with a stale
+// advertised height can finish a download spanning two checkpoints when a
+// full header batch crosses the first checkpoint and stops before the next.
+func TestHeaderBatchCrossesCheckpoint(t *testing.T) {
+	t.Parallel()
+
+	params := chaincfg.RegressionNetParams
+	const count = wire.MaxBlockHeadersPerMsg + 1
+	blocks := generateTestBlocks(t, &params, count)
+	params.Checkpoints = []chaincfg.Checkpoint{
+		{Height: 3, Hash: blocks[2].Hash()},
+		{Height: count, Hash: blocks[count-1].Hash()},
+	}
+
+	sm, tearDown := makeMockSyncManager(t, &params)
+	defer tearDown()
+	local, remote := checkpointTestPeer(t, sm, &params, 3)
+	sm.syncPeer = nil
+	sm.peerStates[local].syncCandidate = true
+	sm.startSync()
+	require.Same(t, local, sm.syncPeer)
+	requireGetHeaders(t, remote, &params, *params.GenesisHash)
+
+	// The batch proves the first checkpoint and stops before the second.
+	// The blocks through the first checkpoint download while the next
+	// headers are requested.
+	sm.handleHeadersMsg(&headersMsg{
+		headers: headersFor(t, blocks[:count-1]...), peer: local,
+	})
+	requireGetHeaders(t, remote, &params, *blocks[count-2].Hash())
+	requireGetData(t, remote, &params,
+		*blocks[0].Hash(), *blocks[1].Hash(), *blocks[2].Hash())
+	require.Len(t, sm.requestedBlocks, 3)
+	for _, block := range blocks[:3] {
+		sm.handleBlockMsg(&blockMsg{block: block, peer: local})
+	}
+	require.Equal(t, int32(3), sm.chain.BestSnapshot().Height)
+	require.Empty(t, sm.requestedBlocks)
+
+	sm.handleHeadersMsg(&headersMsg{
+		headers: headersFor(t, blocks[count-1]), peer: local,
+	})
+	require.Contains(t, sm.requestedBlocks, *blocks[3].Hash())
+	for _, block := range blocks[3:] {
+		require.Contains(t, sm.requestedBlocks, *block.Hash())
+		sm.handleBlockMsg(&blockMsg{block: block, peer: local})
+	}
+	require.Equal(t, int32(count), sm.chain.BestSnapshot().Height)
+	require.False(t, sm.ibdMode)
+}
