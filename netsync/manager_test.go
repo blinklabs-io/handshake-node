@@ -1288,6 +1288,27 @@ func TestBlockConnectedNotificationRemovesCoinbaseProofs(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	txPool, block := coinbaseProofPoolAndBlock(t)
+	sm := &SyncManager{
+		chain:        chain,
+		txMemPool:    txPool,
+		peerNotifier: noopPeerNotifier{},
+	}
+	sm.handleBlockchainNotification(&blockchain.Notification{
+		Type: blockchain.NTBlockConnected,
+		Data: block,
+	})
+
+	proofs, err := txPool.CoinbaseProofs(1)
+	require.NoError(t, err)
+	require.Empty(t, proofs)
+}
+
+// coinbaseProofPoolAndBlock returns a mempool holding one airdrop coinbase
+// proof and a block whose coinbase mines that proof.
+func coinbaseProofPoolAndBlock(t *testing.T) (*mempool.TxPool, *hnsutil.Block) {
+	t.Helper()
+
 	addrHash := make([]byte, 20)
 	addrHash[0] = 0x01
 	addr := wire.Address{Version: 0, Hash: addrHash}
@@ -1297,7 +1318,7 @@ func TestBlockConnectedNotificationRemovesCoinbaseProofs(t *testing.T) {
 		Fee:     7,
 	}
 	txPool := mempool.New(&mempool.Config{})
-	_, err = txPool.AddCoinbaseProof(proof)
+	_, err := txPool.AddCoinbaseProof(proof)
 	require.NoError(t, err)
 
 	coinbase := wire.NewMsgTx(wire.TxVersion)
@@ -1321,19 +1342,7 @@ func TestBlockConnectedNotificationRemovesCoinbaseProofs(t *testing.T) {
 	block := hnsutil.NewBlock(&wire.MsgBlock{
 		Transactions: []*wire.MsgTx{coinbase},
 	})
-	sm := &SyncManager{
-		chain:        chain,
-		txMemPool:    txPool,
-		peerNotifier: noopPeerNotifier{},
-	}
-	sm.handleBlockchainNotification(&blockchain.Notification{
-		Type: blockchain.NTBlockConnected,
-		Data: block,
-	})
-
-	proofs, err := txPool.CoinbaseProofs(1)
-	require.NoError(t, err)
-	require.Empty(t, proofs)
+	return txPool, block
 }
 
 func netsyncAirdropProof(t *testing.T, index uint32, addr wire.Address,

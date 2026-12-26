@@ -440,6 +440,7 @@ func (sm *SyncManager) failActiveQueuedRequest(peer *peerpkg.Peer,
 	}
 	sm.syncPeer = nil
 	sm.deferredSyncRequest = nil
+	sm.exitIBDIfAligned()
 	sm.startSync()
 }
 
@@ -706,8 +707,10 @@ func (sm *SyncManager) expireRequests(now time.Time) {
 	collect(sm.blockRequests, sm.requestedBlocks, true)
 	collect(sm.txRequests, sm.requestedTxns, false)
 
-	// Inventory learned during IBD is not requested from announcers.
-	if sm.ibdMode {
+	// Inventory learned during IBD is not requested from announcers until
+	// the verified header chain and validated chain agree, as in
+	// handleInvMsg.
+	if sm.ibdMode && !sm.current() {
 		return
 	}
 	for peer, invVects := range retries {
@@ -854,7 +857,18 @@ func (sm *SyncManager) updateSyncPeer(dcSyncPeer bool) {
 
 	sm.syncPeer = nil
 	sm.deferredSyncRequest = nil
+	sm.exitIBDIfAligned()
 	sm.startSync()
+}
+
+// exitIBDIfAligned clears IBD after the sync peer is dropped.  A direct block
+// can put the best chain ahead of its header view.  Clear IBD only when the
+// header tip lies on the validated chain; otherwise a known header still needs
+// its block and IBD continues until startSync selects another peer.
+func (sm *SyncManager) exitIBDIfAligned() {
+	if sm.current() {
+		sm.ibdMode = false
+	}
 }
 
 // handleTxMsg handles transaction messages from all peers.
@@ -932,25 +946,17 @@ func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 	sm.peerNotifier.AnnounceNewTransactions(acceptedTxs)
 }
 
-// current returns true if we believe we are synced with our peers, false if we
-// still have blocks to check
+// current returns true when the validated chain is recent and the best header
+// chain has no unconnected or divergent blocks.
 func (sm *SyncManager) current() bool {
 	if !sm.chain.IsCurrent() {
 		return false
 	}
 
-	// if blockChain thinks we are current and we have no syncPeer it
-	// is probably right.
-	if sm.syncPeer == nil {
-		return true
-	}
-
-	// No matter what chain thinks, if we are below the block we are syncing
-	// to we are not current.
-	if sm.chain.BestSnapshot().Height < sm.syncPeer.LastBlock() {
-		return false
-	}
-	return true
+	// A peer's unverified version height cannot make the validated tip
+	// non-current.  A known header branch can, even after its peer leaves.
+	_, headerHeight := sm.chain.BestHeader()
+	return sm.chain.BestChainHeaderForkHeight() == headerHeight
 }
 
 func shouldMarkRejectedBlockInvalid(ruleErr blockchain.RuleError) bool {
@@ -1388,6 +1394,7 @@ func (sm *SyncManager) handleHeadersMsg(hmsg *headersMsg) {
 		return
 	}
 
+	prevBestHash, prevBestHeight := sm.chain.BestHeader()
 	for _, blockHeader := range msg.Headers {
 		_, err := sm.chain.ProcessBlockHeader(
 			blockHeader, blockchain.BFNone, false,
@@ -1421,14 +1428,41 @@ func (sm *SyncManager) handleHeadersMsg(hmsg *headersMsg) {
 			return
 		}
 
-		// Update the last progress time to prevent the stall handler
-		// from disconnecting the sync peer during header download.
-		if peer == sm.syncPeer {
+		// Only an advancing best header is progress.  A peer replaying
+		// headers we already have must not keep the stall timer fresh.
+		bestAdvanced := bestHeight != prevBestHeight ||
+			!bestHash.IsEqual(&prevBestHash)
+		if peer == sm.syncPeer && bestAdvanced {
 			sm.lastProgressTime = time.Now()
 		}
 
-		if bestHeight < sm.syncPeer.LastBlock() {
-			locator := blockchain.BlockLocator([]*chainhash.Hash{&bestHash})
+		// A full batch that did not advance the best header continues
+		// even when the peer's advertised height is not above it, so a
+		// lower-work fork beyond this batch can still be found.
+		fullLowerWorkBatch := !bestAdvanced &&
+			numHeaders == wire.MaxBlockHeadersPerMsg
+		if bestHeight < sm.syncPeer.LastBlock() || fullLowerWorkBatch {
+			var locator blockchain.BlockLocator
+			switch {
+			case bestAdvanced:
+				var err error
+				locator, err = sm.chain.LatestBlockLocatorByHeader()
+				if err != nil {
+					log.Errorf("Failed to get block locator for the "+
+						"latest block header: %v", err)
+					return
+				}
+
+			case numHeaders == wire.MaxBlockHeadersPerMsg:
+				// Continue a lower-work fork from its last header without
+				// counting the known headers as progress.
+				lastHash := msg.Headers[numHeaders-1].BlockHash()
+				locator = sm.chain.BlockLocatorFromHash(&lastHash)
+
+			default:
+				return
+			}
+
 			syncPeer := sm.syncPeer
 			if err := syncPeer.PushGetHeadersMsg(
 				locator, &zeroHash,
@@ -1615,6 +1649,7 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 		return
 	}
 	sm.ensureRequestedProofMaps(state)
+	current := sm.current()
 
 	// Attempt to find the final block in the inventory list.  There may
 	// not be one.
@@ -1632,14 +1667,14 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 	// announced block for this peer. We'll use this information later to
 	// update the heights of peers based on blocks we've accepted that they
 	// previously announced.
-	if lastBlock != -1 && (peer != sm.syncPeer || sm.current()) {
+	if lastBlock != -1 && (peer != sm.syncPeer || current) {
 		peer.UpdateLastAnnouncedBlock(&invVects[lastBlock].Hash)
 	}
 
 	// Ignore invs from peers that aren't the sync peer if we are not
 	// current. Helps prevent fetching a mass of orphans. When syncPeer
 	// is nil, accept invs from any peer.
-	if sm.syncPeer != nil && peer != sm.syncPeer && !sm.current() {
+	if sm.syncPeer != nil && peer != sm.syncPeer && !current {
 		return
 	}
 
@@ -1676,7 +1711,7 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 
 	// If our chain is current and a peer announces a block we already
 	// know of, then update their current block height.
-	if lastBlock != -1 && sm.current() {
+	if lastBlock != -1 && current {
 		blkHeight, err := sm.chain.BlockHeightByHash(&invVects[lastBlock].Hash)
 		if err == nil {
 			peer.UpdateLastBlockHeight(blkHeight)
@@ -1706,8 +1741,9 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 
 		// Do not fetch block inventory before the final checkpoint is
 		// connected, even if the selected peer ended IBD at an earlier
-		// one.  Ignore all inventory in the initial block download mode.
-		if sm.ibdMode || checkpointPending &&
+		// one.  Ignore inventory in the initial block download mode until
+		// the verified header chain and validated chain agree.
+		if sm.ibdMode && !current || checkpointPending &&
 			(iv.Type == wire.InvTypeBlock ||
 				iv.Type == wire.InvTypeWitnessBlock) {
 
@@ -2047,10 +2083,11 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 
 	// A block has been connected to the main block chain.
 	case blockchain.NTBlockConnected:
-		// Don't attempt to update the mempool if we're not current.
-		// The mempool is empty and the fee estimator is useless unless
-		// we're caught up.
-		if !sm.current() {
+		// Don't attempt to update the mempool if the validated chain is
+		// not current.  The mempool is empty and the fee estimator is
+		// useless unless we're caught up.  Known headers ahead of the tip
+		// do not skip this cleanup: their blocks connect one at a time.
+		if !sm.chain.IsCurrent() {
 			return
 		}
 

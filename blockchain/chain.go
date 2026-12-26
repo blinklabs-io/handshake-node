@@ -1270,6 +1270,49 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 	return detachBlocks, attachBlocks, detachSpentTxOuts, nil
 }
 
+// resetBestHeaderIfInvalid marks indexed descendants of failed blocks invalid
+// and removes them from the best header chain.  Descendants that only have
+// headers are not part of the failed connect attempt, so without this a failed
+// branch stays the best header chain and a later header could promote it with
+// more work.  This function must be called with the chain lock held.
+func (b *BlockChain) resetBestHeaderIfInvalid() {
+	for _, tip := range b.index.InactiveTips(b.bestChain) {
+		var invalidAncestor *blockNode
+		for node := tip; node != nil && !b.bestChain.Contains(node); node = node.parent {
+			if b.index.NodeStatus(node).KnownInvalid() {
+				invalidAncestor = node
+			}
+		}
+		if invalidAncestor == nil {
+			continue
+		}
+
+		for node := tip; node != invalidAncestor; node = node.parent {
+			if !b.index.NodeStatus(node).KnownInvalid() {
+				b.index.SetStatusFlags(node, statusInvalidAncestor)
+			}
+		}
+	}
+
+	var invalidAncestor *blockNode
+	for node := b.bestHeader.Tip(); node != nil; node = node.parent {
+		if b.index.NodeStatus(node).KnownInvalid() {
+			invalidAncestor = node
+		}
+	}
+	if invalidAncestor == nil {
+		return
+	}
+
+	for node := b.bestHeader.Tip(); node != invalidAncestor; node = node.parent {
+		b.index.SetStatusFlags(node, statusInvalidAncestor)
+	}
+
+	// Reselect across every valid header tip, so a valid header-only branch
+	// with more work than the failed block's parent is kept.
+	b.updateBestHeaderForInvalidation()
+}
+
 // connectBestChain handles connecting the passed block to the chain while
 // respecting proper chain selection according to the chain with the most
 // proof of work.  In the typical case, the new block simply extends the main
@@ -1328,6 +1371,7 @@ func (b *BlockChain) connectBestChain(node *blockNode, block *hnsutil.Block, fla
 				b.index.SetStatusFlags(node, statusValid)
 			} else if _, ok := err.(RuleError); ok {
 				b.index.SetStatusFlags(node, statusValidateFailed)
+				b.resetBestHeaderIfInvalid()
 			} else {
 				return false, err
 			}
@@ -1346,6 +1390,7 @@ func (b *BlockChain) connectBestChain(node *blockNode, block *hnsutil.Block, fla
 			if err != nil {
 				if _, ok := err.(RuleError); ok {
 					b.index.SetStatusFlags(node, statusValidateFailed)
+					b.resetBestHeaderIfInvalid()
 					flushIndexState()
 				}
 				return false, err
@@ -1370,6 +1415,7 @@ func (b *BlockChain) connectBestChain(node *blockNode, block *hnsutil.Block, fla
 				b.index.SetStatusFlags(
 					node, statusValidateFailed,
 				)
+				b.resetBestHeaderIfInvalid()
 			}
 
 			flushIndexState()
@@ -1422,6 +1468,9 @@ func (b *BlockChain) connectBestChain(node *blockNode, block *hnsutil.Block, fla
 	// Reorganize the chain.
 	log.Infof("REORGANIZE: Block %v is causing a reorganize.", node.hash)
 	err = b.reorganizeChain(detachNodes, attachNodes)
+	if err != nil {
+		b.resetBestHeaderIfInvalid()
+	}
 
 	// Either getReorganizeNodes or reorganizeChain could have made unsaved
 	// changes to the block index, so flush regardless of whether there was an
@@ -2046,23 +2095,25 @@ func (b *BlockChain) updateBestHeaderForInvalidation() {
 		return
 	}
 
-	candidates := b.index.InactiveTips(b.bestHeader)
-	for node := b.bestHeader.Tip(); node != nil; node = node.parent {
-		if !b.index.NodeStatus(node).KnownInvalid() {
-			candidates = append(candidates, node)
-			break
-		}
-	}
-
+	// Each candidate is replaced by its first valid ancestor, so a valid
+	// header whose children are all invalid stays eligible.
 	var bestTip *blockNode
-	for _, tip := range candidates {
-		if b.index.NodeStatus(tip).KnownInvalid() {
-			continue
-		}
-		if bestTip == nil || tip.workSum.Cmp(bestTip.workSum) > 0 {
-			bestTip = tip
+	consider := func(node *blockNode) {
+		for ; node != nil; node = node.parent {
+			if b.index.NodeStatus(node).KnownInvalid() {
+				continue
+			}
+			if bestTip == nil || node.workSum.Cmp(bestTip.workSum) > 0 {
+				bestTip = node
+			}
+			return
 		}
 	}
+	for _, tip := range b.index.InactiveTips(b.bestHeader) {
+		consider(tip)
+	}
+	consider(b.bestHeader.Tip())
+	consider(b.bestChain.Tip())
 
 	if bestTip != nil {
 		b.bestHeader.SetTip(bestTip)

@@ -400,3 +400,37 @@ func TestExpireRequestsDoesNotRetryDuringIBD(t *testing.T) {
 		"the backup announcer must not be asked during IBD")
 	require.Empty(t, backupState.requestQueue)
 }
+
+// TestExpireRequestsRetriesAtCurrentTipDuringIBD checks that an expired
+// request is retried from its backup announcer while IBD is set at an aligned
+// current tip, where inventory is requested again.
+func TestExpireRequestsRetriesAtCurrentTipDuringIBD(t *testing.T) {
+	t.Parallel()
+
+	sm, params, tearDown := requestTestManager(t)
+	defer tearDown()
+	addCurrentTip(t, sm, params, *params.GenesisHash, 0)
+
+	silent, silentRemote, cleanupSilent := connectSyncTestPeer(t, params, 0)
+	defer cleanupSilent()
+	backup, backupRemote, cleanupBackup := connectSyncTestPeer(t, params, 1)
+	defer cleanupBackup()
+	silentState, backupState := newRequestTestState(), newRequestTestState()
+	sm.peerStates[silent] = silentState
+	sm.peerStates[backup] = backupState
+
+	txHash := chainhash.Hash{0x2c}
+	txIV := wire.NewInvVect(wire.InvTypeTx, &txHash)
+	announceInv(t, sm, silent, txIV)
+	requireGetData(t, silentRemote, params, txHash)
+	announceInv(t, sm, backup, txIV)
+	require.Same(t, backup, sm.txRequests[txHash].backup)
+
+	sm.ibdMode = true
+	require.True(t, sm.current())
+	sm.expireRequests(time.Now().Add(maxRequestDuration + time.Second))
+
+	require.Contains(t, backupState.requestedTxns, txHash,
+		"the backup announcer must be asked at a current tip")
+	requireGetData(t, backupRemote, params, txHash)
+}
