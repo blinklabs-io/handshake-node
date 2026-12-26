@@ -609,7 +609,6 @@ var rpcLimited = map[string]struct{}{
 	"getmempoolentry":       {},
 	"getnettotals":          {},
 	"getnetworkinfo":        {},
-	"getnetworkhashps":      {},
 	"getrawmempool":         {},
 	"getrawtransaction":     {},
 	"gettxout":              {},

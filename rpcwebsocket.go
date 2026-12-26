@@ -25,7 +25,6 @@ import (
 	"github.com/blinklabs-io/handshake-node/blockchain"
 	"github.com/blinklabs-io/handshake-node/chaincfg"
 	"github.com/blinklabs-io/handshake-node/chaincfg/chainhash"
-	"github.com/blinklabs-io/handshake-node/database"
 	"github.com/blinklabs-io/handshake-node/hnsjson"
 	"github.com/blinklabs-io/handshake-node/hnsutil"
 	"github.com/blinklabs-io/handshake-node/txscript"
@@ -3060,10 +3059,9 @@ fetchRange:
 		for i := range hashList {
 			blk, err := chain.BlockByHash(&hashList[i])
 			if err != nil {
-				// Only handle reorgs if a block could not be
-				// found for the hash.
-				if dbErr, ok := err.(database.Error); !ok ||
-					dbErr.ErrorCode != database.ErrBlockNotFound {
+				// A block that is still in the main chain may have been
+				// pruned. Retrying the same hash would never make progress.
+				if chain.MainChainHasBlock(&hashList[i]) {
 
 					rpcsLog.Errorf("Error looking up "+
 						"block: %v", err)

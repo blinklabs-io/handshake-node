@@ -34,6 +34,7 @@ import (
 	"github.com/blinklabs-io/handshake-node/database"
 	"github.com/blinklabs-io/handshake-node/hnsutil"
 	"github.com/blinklabs-io/handshake-node/hnsutil/bloom"
+	"github.com/blinklabs-io/handshake-node/internal/lru"
 	"github.com/blinklabs-io/handshake-node/mempool"
 	"github.com/blinklabs-io/handshake-node/mining"
 	"github.com/blinklabs-io/handshake-node/mining/cpuminer"
@@ -44,7 +45,6 @@ import (
 	"github.com/blinklabs-io/handshake-node/utxorpc"
 	"github.com/blinklabs-io/handshake-node/wire"
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/decred/dcrd/lru"
 )
 
 const (
@@ -340,7 +340,7 @@ type serverPeer struct {
 	isWhitelisted   bool
 	filter          *bloom.Filter
 	addressesMtx    sync.RWMutex
-	knownAddresses  lru.Cache
+	knownAddresses  *lru.Set[string]
 	banScore        connmgr.DynamicBanScore
 	proofRequests   *proofRequestWindow
 	inboundSlotHeld bool
@@ -358,7 +358,7 @@ func newServerPeer(s *server, isPersistent bool) *serverPeer {
 		server:         s,
 		persistent:     isPersistent,
 		filter:         bloom.LoadFilter(nil),
-		knownAddresses: lru.NewCache(5000),
+		knownAddresses: lru.NewSet[string](5000),
 		proofRequests:  newProofRequestWindow(s.maxProofRPS),
 		quit:           make(chan struct{}),
 		txProcessed:    make(chan struct{}, 1),
@@ -378,7 +378,7 @@ func (sp *serverPeer) newestBlock() (*chainhash.Hash, int32, error) {
 func (sp *serverPeer) addKnownAddresses(addresses []*wire.NetAddressV2) {
 	sp.addressesMtx.Lock()
 	for _, na := range addresses {
-		sp.knownAddresses.Add(addrmgr.NetAddressKey(na))
+		sp.knownAddresses.Put(addrmgr.NetAddressKey(na))
 	}
 	sp.addressesMtx.Unlock()
 }

@@ -8,12 +8,10 @@ require (
 	github.com/blinklabs-io/handshake-node/hnsutil v0.0.0-00010101000000-000000000000
 	github.com/btcsuite/btcd/btcec/v2 v2.5.1
 	github.com/btcsuite/btclog v1.0.0
-	github.com/btcsuite/websocket v0.0.0-20150119174127-31079b680792
 	github.com/cloudflare/circl v1.6.5
 	github.com/davecgh/go-spew v1.1.1
 	github.com/deatil/go-cryptobin v1.1.1028
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1
-	github.com/decred/dcrd/lru v1.1.3
 	github.com/gorilla/websocket v1.5.3
 	github.com/jessevdk/go-flags v1.6.1
 	github.com/jrick/logrotate v1.1.2

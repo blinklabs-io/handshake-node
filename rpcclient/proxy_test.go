@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/btcsuite/websocket"
+	"github.com/gorilla/websocket"
 
 	"github.com/blinklabs-io/handshake-node/internal/socks/sockstest"
 )
