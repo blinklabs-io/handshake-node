@@ -97,3 +97,76 @@ func TestSyncPeerLossKeepsIBDForMissingHeaderBlocks(t *testing.T) {
 	require.Contains(t, sm.peerStates[honest].requestedBlocks, hash)
 	require.NotContains(t, sm.peerStates[withholder].requestedBlocks, hash)
 }
+
+// TestFalseHeightPeersCannotSuppressCurrentTipInventory verifies that a peer's
+// unverified advertised height cannot suppress honest block and transaction
+// inventory at a validated current tip, including after the sync role rotates
+// between false-height peers.
+func TestFalseHeightPeersCannotSuppressCurrentTipInventory(t *testing.T) {
+	t.Parallel()
+
+	sm, params, tearDown := requestTestManager(t)
+	defer tearDown()
+	tip := addCurrentTip(t, sm, params, *params.GenesisHash, 0)
+	_, err := sm.chain.ProcessBlockHeader(
+		&tip.MsgBlock().Header, blockchain.BFNone, false)
+	require.NoError(t, err)
+	_, headerHeight := sm.chain.BestHeader()
+	require.Equal(t, int32(1), headerHeight)
+
+	first := newSyncCandidate(t, sm, 2)
+	sm.startSync()
+	require.Same(t, first, sm.syncPeer)
+	require.True(t, sm.ibdMode)
+	honest := newSyncCandidate(t, sm, 1)
+	second := newSyncCandidate(t, sm, 2)
+	sm.peerStates[honest].requestedProofs = map[chainhash.Hash]struct{}{}
+
+	announce := func(seed byte) {
+		blockHash := chainhash.Hash{seed}
+		txHash := chainhash.Hash{seed + 1}
+		announceInv(t, sm, honest,
+			wire.NewInvVect(wire.InvTypeBlock, &blockHash),
+			wire.NewInvVect(wire.InvTypeTx, &txHash))
+		require.Contains(t, sm.peerStates[honest].requestedBlocks,
+			blockHash)
+		require.Contains(t, sm.peerStates[honest].requestedTxns, txHash)
+	}
+	announce(0x41)
+
+	sm.lastProgressTime = time.Now().Add(-maxStallDuration - time.Minute)
+	sm.handleStallSample()
+	sm.handleDonePeerMsg(first)
+	require.Same(t, second, sm.syncPeer)
+	require.True(t, sm.ibdMode)
+	announce(0x43)
+}
+
+// TestUnverifiedHeightKeepsIBDGuardForDivergentHeaders verifies that the
+// IBD inventory guard stays in force once a header branch is ahead of the
+// validated chain: the sync peer's block announcements are ignored while IBD
+// is active.  The sync peer is the announcer so only the IBD guard, not the
+// earlier non-sync-peer guard, can refuse it.
+func TestUnverifiedHeightKeepsIBDGuardForDivergentHeaders(t *testing.T) {
+	t.Parallel()
+
+	sm, params, tearDown := requestTestManager(t)
+	defer tearDown()
+	tip := addCurrentTip(t, sm, params, *params.GenesisHash, 0)
+	next := generateTestBlocksFrom(t, params, *tip.Hash(),
+		tip.MsgBlock().Header.Timestamp, 1, 1, 0)[0]
+	_, err := sm.chain.ProcessBlockHeader(
+		&next.MsgBlock().Header, blockchain.BFNone, false)
+	require.NoError(t, err)
+
+	syncPeer := newSyncCandidate(t, sm, 2)
+	sm.startSync()
+	require.Same(t, syncPeer, sm.syncPeer)
+	require.True(t, sm.ibdMode)
+	sm.peerStates[syncPeer].requestedProofs = map[chainhash.Hash]struct{}{}
+
+	hash := chainhash.Hash{0x51}
+	announceInv(t, sm, syncPeer, wire.NewInvVect(wire.InvTypeBlock, &hash))
+	require.NotContains(t, sm.peerStates[syncPeer].requestedBlocks, hash,
+		"inventory must stay ignored while a header branch needs blocks")
+}
