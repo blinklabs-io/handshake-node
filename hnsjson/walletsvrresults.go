@@ -88,7 +88,7 @@ func (e *GetAddressInfoResult) UnmarshalJSON(data []byte) error {
 	}
 
 	// Step 3: Unmarshal the data into the anonymous struct.
-	if err := json.Unmarshal(data, &aux); err != nil {
+	if err := json.Unmarshal(data, aux); err != nil {
 		return err
 	}
 
@@ -120,8 +120,14 @@ func (e *GetAddressInfoResult) UnmarshalJSON(data []byte) error {
 			}
 		}
 
-		e.Embedded = (*embeddedAddressInfo)(aux.Embedded.EmbeddedAlias)
-		e.Embedded.ScriptType = embeddedSc
+		// The embedded alias is only allocated when the object carries a
+		// field it owns, so it can be nil for an empty object.
+		embedded := (*embeddedAddressInfo)(aux.Embedded.EmbeddedAlias)
+		if embedded == nil {
+			embedded = &embeddedAddressInfo{}
+		}
+		embedded.ScriptType = embeddedSc
+		e.Embedded = embedded
 	}
 
 	return nil
@@ -183,9 +189,19 @@ func (h *ScanningOrFalse) UnmarshalJSON(data []byte) error {
 	case bool:
 		h.Value = v
 	case map[string]any:
+		duration, ok := v["duration"].(float64)
+		if !ok {
+			return fmt.Errorf("invalid scanning duration: %v",
+				v["duration"])
+		}
+		progress, ok := v["progress"].(float64)
+		if !ok {
+			return fmt.Errorf("invalid scanning progress: %v",
+				v["progress"])
+		}
 		h.Value = ScanProgress{
-			Duration: int(v["duration"].(float64)),
-			Progress: v["progress"].(float64),
+			Duration: int(duration),
+			Progress: progress,
 		}
 	default:
 		return fmt.Errorf("invalid scanning value: %v", unmarshalled)

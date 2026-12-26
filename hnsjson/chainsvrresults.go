@@ -432,7 +432,7 @@ type StringOrArray []string
 
 // MarshalJSON implements the json.Marshaler interface.
 func (h StringOrArray) MarshalJSON() ([]byte, error) {
-	return json.Marshal(h)
+	return json.Marshal([]string(h))
 }
 
 // UnmarshalJSON implements the json.Unmarshaler interface.
@@ -443,6 +443,9 @@ func (h *StringOrArray) UnmarshalJSON(data []byte) error {
 	}
 
 	switch v := unmarshalled.(type) {
+	case nil:
+		*h = nil
+
 	case string:
 		*h = []string{v}
 
@@ -590,7 +593,7 @@ func (g *GetTxOutSetInfoResult) UnmarshalJSON(data []byte) error {
 	}
 
 	// Step 3: Unmarshal the data into the anonymous struct.
-	if err := json.Unmarshal(data, &aux); err != nil {
+	if err := json.Unmarshal(data, aux); err != nil {
 		return err
 	}
 
