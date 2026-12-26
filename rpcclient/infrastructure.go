@@ -29,7 +29,7 @@ import (
 	"github.com/blinklabs-io/handshake-node/chaincfg"
 	"github.com/blinklabs-io/handshake-node/hnsjson"
 	"github.com/btcsuite/go-socks/socks"
-	"github.com/btcsuite/websocket"
+	"github.com/gorilla/websocket"
 )
 
 var (
@@ -108,6 +108,13 @@ type jsonRequest struct {
 	cmd            any
 	marshalledJSON []byte
 	responseChan   chan *Response
+
+	// sendChan and disconnect record the websocket connection's channels
+	// at request admission.  resendRequests skips requests already
+	// admitted on the active connection, and sendMessage never writes
+	// onto a replacement socket's queue.
+	sendChan   chan []byte
+	disconnect <-chan struct{}
 }
 
 // Client represents a Bitcoin RPC client which allows easy access to the
@@ -177,6 +184,11 @@ type Client struct {
 	disconnect      chan struct{}
 	shutdown        chan struct{}
 	wg              sync.WaitGroup
+
+	// connWG tracks the active websocket connection's wsInHandler and
+	// wsOutHandler goroutines so wsReconnectHandler waits for them to exit
+	// before starting handlers for a reconnected socket.
+	connWG sync.WaitGroup
 }
 
 // NextID returns the next id to be used when sending a JSON-RPC message.  This
@@ -214,6 +226,15 @@ func (c *Client) addRequest(jReq *jsonRequest) error {
 	}
 
 	if !c.batch {
+		// Snapshot the active connection's channels atomically with
+		// request admission (requestLock -> mtx, the same order
+		// Shutdown uses) so a request admitted while offline cannot
+		// later be written onto a replacement socket's queue.
+		c.mtx.Lock()
+		jReq.sendChan = c.sendChan
+		jReq.disconnect = c.disconnect
+		c.mtx.Unlock()
+
 		element := c.requestList.PushBack(jReq)
 		c.requestMap[jReq.id] = element
 	} else {
@@ -427,7 +448,7 @@ func (c *Client) handleMessage(msg []byte) {
 			return
 		}
 		// Deliver the notification.
-		log.Tracef("Received notification [%s]", in.Method)
+		log.Tracef("Received notification [%q]", in.Method)
 		c.handleNotification(in.rawNotification)
 		return
 	}
@@ -444,12 +465,12 @@ func (c *Client) handleMessage(msg []byte) {
 	}
 
 	id := uint64(*in.ID)
-	log.Tracef("Received response for id %d (result %s)", id, in.Result)
+	log.Tracef("Received response for id %d (result %q)", id, in.Result)
 	request := c.removeRequest(id)
 
 	// Nothing more to do if there is no request associated with this reply.
 	if request == nil || request.responseChan == nil {
-		log.Warnf("Received unexpected reply: %s (id %d)", in.Result,
+		log.Warnf("Received unexpected reply: %q (id %d)", in.Result,
 			id)
 		return
 	}
@@ -476,8 +497,14 @@ func (c *Client) shouldLogReadError(err error) bool {
 	default:
 	}
 
-	// No logging when the connection has been disconnected.
+	// No logging when the connection has been disconnected, including when
+	// the server closed it normally with a close frame.
 	if err == io.EOF {
+		return false
+	}
+	if websocket.IsCloseError(err, websocket.CloseNormalClosure,
+		websocket.CloseGoingAway) {
+
 		return false
 	}
 	if opErr, ok := err.(*net.OpError); ok && !opErr.Temporary() {
@@ -487,9 +514,9 @@ func (c *Client) shouldLogReadError(err error) bool {
 	return true
 }
 
-// wsInHandler handles all incoming messages for the websocket connection
-// associated with the client.  It must be run as a goroutine.
-func (c *Client) wsInHandler() {
+// wsInHandler handles all incoming messages for the passed websocket
+// connection.  It must be run as a goroutine.
+func (c *Client) wsInHandler(wsConn *websocket.Conn) {
 out:
 	for {
 		// Break out of the loop once the shutdown channel has been
@@ -501,7 +528,7 @@ out:
 		default:
 		}
 
-		_, msg, err := c.wsConn.ReadMessage()
+		_, msg, err := wsConn.ReadMessage()
 		if err != nil {
 			// Log the error if it's not due to disconnecting.
 			if c.shouldLogReadError(err) {
@@ -513,8 +540,10 @@ out:
 		c.handleMessage(msg)
 	}
 
-	// Ensure the connection is closed.
+	// Ensure the connection is closed before releasing connWG so
+	// wsReconnectHandler cannot activate a new connection first.
 	c.Disconnect()
+	c.connWG.Done()
 	c.wg.Done()
 	log.Tracef("RPC client input handler done for %s", c.config.Host)
 }
@@ -529,23 +558,26 @@ func (c *Client) disconnectChan() <-chan struct{} {
 	return ch
 }
 
-// wsOutHandler handles all outgoing messages for the websocket connection.  It
-// uses a buffered channel to serialize output messages while allowing the
-// sender to continue running asynchronously.  It must be run as a goroutine.
-func (c *Client) wsOutHandler() {
+// wsOutHandler handles all outgoing messages for the passed websocket
+// connection.  It uses a buffered channel to serialize output messages while
+// allowing the sender to continue running asynchronously.  It must be run as a
+// goroutine.
+func (c *Client) wsOutHandler(wsConn *websocket.Conn,
+	sendChan <-chan []byte, disconnect <-chan struct{}) {
+
 out:
 	for {
 		// Send any messages ready for send until the client is
-		// disconnected closed.
+		// disconnected.
 		select {
-		case msg := <-c.sendChan:
-			err := c.wsConn.WriteMessage(websocket.TextMessage, msg)
+		case msg := <-sendChan:
+			err := wsConn.WriteMessage(websocket.TextMessage, msg)
 			if err != nil {
 				c.Disconnect()
 				break out
 			}
 
-		case <-c.disconnectChan():
+		case <-disconnect:
 			break out
 		}
 	}
@@ -555,23 +587,27 @@ out:
 cleanup:
 	for {
 		select {
-		case <-c.sendChan:
+		case <-sendChan:
 		default:
 			break cleanup
 		}
 	}
+	c.connWG.Done()
 	c.wg.Done()
 	log.Tracef("RPC client output handler done for %s", c.config.Host)
 }
 
-// sendMessage sends the passed JSON to the connected server using the
-// websocket connection.  It is backed by a buffered channel, so it will not
-// block until the send channel is full.
-func (c *Client) sendMessage(marshalledJSON []byte) {
-	// Don't send the message if disconnected.
+// sendMessage sends the passed JSON using the connection's websocket send
+// channel.  It is backed by a buffered channel, so it will not block until the
+// send channel is full or the bound connection disconnects.  If both cases are
+// ready after a disconnect, enqueuing is harmless because only the retired
+// socket's wsOutHandler reads that channel.
+func (c *Client) sendMessage(sendChan chan []byte,
+	disconnect <-chan struct{}, marshalledJSON []byte) {
+
 	select {
-	case c.sendChan <- marshalledJSON:
-	case <-c.disconnectChan():
+	case sendChan <- marshalledJSON:
+	case <-disconnect:
 		return
 	}
 }
@@ -679,7 +715,8 @@ var ignoreResends = map[string]struct{}{
 // resendRequests resends any requests that had not completed when the client
 // disconnected.  It is intended to be called once the client has reconnected as
 // a separate goroutine.
-func (c *Client) resendRequests() {
+func (c *Client) resendRequests(sendChan chan []byte,
+	disconnect <-chan struct{}) {
 	// Set the notification state back up.  If anything goes wrong,
 	// disconnect the client.
 	if err := c.reregisterNtfns(); err != nil {
@@ -699,6 +736,11 @@ func (c *Client) resendRequests() {
 		nextElem = e.Next()
 
 		jReq := e.Value.(*jsonRequest)
+		if jReq.disconnect == disconnect {
+			// Already admitted on this active connection, so it is
+			// neither pruned nor resent a second time.
+			continue
+		}
 		if _, ok := ignoreResends[jReq.method]; ok {
 			// If a request is not sent on reconnect, remove it
 			// from the request structures, since no reply is
@@ -720,7 +762,7 @@ func (c *Client) resendRequests() {
 
 		log.Tracef("Sending command [%s] with id %d", jReq.method,
 			jReq.id)
-		c.sendMessage(jReq.marshalledJSON)
+		c.sendMessage(sendChan, disconnect, jReq.marshalledJSON)
 	}
 }
 
@@ -736,9 +778,13 @@ func (c *Client) wsReconnectHandler() {
 out:
 	for {
 		select {
-		case <-c.disconnect:
-			// On disconnect, fallthrough to reestablish the
-			// connection.
+		case <-c.disconnectChan():
+			// Wait for the previous connection's input and output
+			// handlers to exit before reconnecting so stale
+			// notification callbacks cannot run after the new
+			// socket starts and the old output handler cannot
+			// drain messages queued for the new socket.
+			c.connWG.Wait()
 
 		case <-c.shutdown:
 			break out
@@ -778,23 +824,33 @@ out:
 			c.backendVersion = nil
 			c.backendVersionMu.Unlock()
 
-			// Reset the connection state and signal the reconnect
-			// has happened.
+			// Reset the connection state and start the new
+			// connection's handlers atomically under c.mtx while
+			// honoring any concurrent shutdown.
 			c.mtx.Lock()
+			select {
+			case <-c.shutdown:
+				c.mtx.Unlock()
+				_ = wsConn.Close()
+				break out
+			default:
+			}
 			c.wsConn = wsConn
 			c.retryCount = 0
 
-			c.disconnect = make(chan struct{})
+			// Fresh send and disconnect channels keep payloads
+			// bound to a prior socket out of the new queue.
+			sendChan := make(chan []byte, sendBufferSize)
+			disconnect := make(chan struct{})
+			c.sendChan = sendChan
+			c.disconnect = disconnect
 			c.disconnected = false
-			c.mtx.Unlock()
-
-			// Start processing input and output for the
-			// new connection.
 			c.start()
+			c.mtx.Unlock()
 
 			// Reissue pending requests in another goroutine since
 			// the send can block.
-			go c.resendRequests()
+			go c.resendRequests(sendChan, disconnect)
 
 			// Break out of the reconnect loop back to wait for
 			// disconnect again.
@@ -1044,7 +1100,7 @@ func (c *Client) sendRequest(jReq *jsonRequest) {
 		return
 	}
 	log.Tracef("Sending command [%s] with id %d", jReq.method, jReq.id)
-	c.sendMessage(jReq.marshalledJSON)
+	c.sendMessage(jReq.sendChan, jReq.disconnect, jReq.marshalledJSON)
 }
 
 // SendCmd sends the passed command to the associated server and returns a
@@ -1220,7 +1276,11 @@ func (c *Client) start() {
 		c.wg.Add(1)
 		go c.sendPostHandler()
 	} else {
+		wsConn := c.wsConn
+		sendChan := c.sendChan
+		disconnect := c.disconnect
 		c.wg.Add(3)
+		c.connWG.Add(2)
 		go func() {
 			if c.ntfnHandlers != nil {
 				if c.ntfnHandlers.OnClientConnected != nil {
@@ -1229,8 +1289,8 @@ func (c *Client) start() {
 			}
 			c.wg.Done()
 		}()
-		go c.wsInHandler()
-		go c.wsOutHandler()
+		go c.wsInHandler(wsConn)
+		go c.wsOutHandler(wsConn, sendChan, disconnect)
 	}
 }
 
@@ -1323,6 +1383,12 @@ type ConnConfig struct {
 	// EnableBCInfoHacks is an option provided to enable compatibility hacks
 	// when connecting to blockchain.info RPC server
 	EnableBCInfoHacks bool
+
+	// netDialContext, if set, opens the network connection of a websocket
+	// instead of the default dialer. Tests use it to connect over in-memory
+	// pipes.
+	netDialContext func(ctx context.Context, network,
+		addr string) (net.Conn, error)
 }
 
 // getAuth returns the username and passphrase that will actually be used for
@@ -1457,7 +1523,13 @@ func dial(config *ConnConfig) (*websocket.Conn, error) {
 
 	// Create a websocket dialer that will be used to make the connection.
 	// It is modified by the proxy setting below as needed.
-	dialer := websocket.Dialer{TLSClientConfig: tlsConfig}
+	// The handshake timeout keeps a server that stalls the handshake from
+	// hanging the dial.
+	dialer := websocket.Dialer{
+		NetDialContext:   config.netDialContext,
+		TLSClientConfig:  tlsConfig,
+		HandshakeTimeout: defaultHTTPTimeout,
+	}
 
 	// Setup the proxy if one is configured.
 	if config.Proxy != "" {

@@ -115,6 +115,13 @@ func (a *Address) Decode(r io.Reader) error {
 		a.Hash = nil
 		return nil
 	}
+	// validateAddressFields already enforces this; checking it here keeps
+	// the allocation bound next to the allocation.
+	if hashLen > maxAddressHashLen {
+		return messageError("Address.Decode", fmt.Sprintf(
+			"address hash length %d exceeds max %d", hashLen,
+			maxAddressHashLen))
+	}
 	a.Hash = make([]byte, hashLen)
 	_, err = io.ReadFull(r, a.Hash)
 	return err
