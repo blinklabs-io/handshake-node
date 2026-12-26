@@ -172,3 +172,33 @@ func TestForwardSpendRejectedInBlockOrder(t *testing.T) {
 			cacheBefore)
 	}
 }
+
+// TestForwardSpendCannotConnectToCache checks the connection path that fast
+// add and known-valid blocks take, which skips checkConnectBlock: connecting
+// a forward spend to the UTXO cache in block order fails because the spent
+// output does not exist yet.
+func TestForwardSpendCannotConnectToCache(t *testing.T) {
+	// Not t.Parallel: chainSetup synchronizes a clock on deployment starters
+	// shared through chaincfg.RegressionNetParams, and its teardown removes
+	// the shared testdbs root.
+
+	f := newForwardSpendFixture(t)
+
+	parent := f.spend(f.funding, f.value)
+	later := f.spend(wire.OutPoint{Hash: parent.TxHash(), Index: 0}, f.value)
+	forward := f.spend(wire.OutPoint{Hash: later.TxHash(), Index: 0}, f.value)
+
+	coinbase := testhelper.CreateCoinbaseTx(1, CalcBlockSubsidy(1, f.params))
+	block := hnsutil.NewBlock(&wire.MsgBlock{
+		Transactions: []*wire.MsgTx{coinbase, parent, forward, later},
+	})
+	block.SetHeight(1)
+
+	err := f.chain.utxoCache.connectTransactions(block, nil)
+	if err == nil {
+		t.Fatal("cache connected a block with a forward spend")
+	}
+	if _, ok := err.(AssertError); !ok {
+		t.Fatalf("got %v (%T), want AssertError for the missing input", err, err)
+	}
+}
