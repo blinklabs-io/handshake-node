@@ -769,8 +769,24 @@ func trackRequest(info *map[chainhash.Hash]inFlightRequest,
 	(*info)[hash] = inFlightRequest{peer: peer, requestedAt: time.Now()}
 }
 
+// backupAvailable reports whether a backup announcer is still registered and
+// has not started disconnecting.  Its done event can arrive after its Done
+// channel closes, and until then the peer stays in peerStates.
+func (sm *SyncManager) backupAvailable(backup *peerpkg.Peer) bool {
+	if backup == nil || sm.peerStates[backup] == nil {
+		return false
+	}
+	select {
+	case <-backup.Done():
+		return false
+	default:
+		return true
+	}
+}
+
 // noteBackupAnnouncer remembers peer as a retry source for a request that
-// another peer owns.  A backup that has since disconnected is replaced.
+// another peer owns.  A backup that has disconnected or is disconnecting is
+// replaced.
 func (sm *SyncManager) noteBackupAnnouncer(
 	info map[chainhash.Hash]inFlightRequest, iv *wire.InvVect,
 	peer *peerpkg.Peer) {
@@ -779,7 +795,7 @@ func (sm *SyncManager) noteBackupAnnouncer(
 	if !ok || request.peer == peer {
 		return
 	}
-	if request.backup != nil && sm.peerStates[request.backup] != nil {
+	if sm.backupAvailable(request.backup) {
 		return
 	}
 	request.backup = peer

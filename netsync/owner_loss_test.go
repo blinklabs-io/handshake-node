@@ -200,3 +200,43 @@ func TestFetchHigherPeersSkipsDisconnectedPeer(t *testing.T) {
 	require.True(t, got[0] == live,
 		"a disconnected peer was offered as a sync candidate")
 }
+
+// TestDepartingBackupDoesNotDisplaceNextAnnouncer checks the window after a
+// backup disconnects but before its done event removes it from peerStates: a
+// later live announcer takes the backup slot and receives the retry.
+func TestDepartingBackupDoesNotDisplaceNextAnnouncer(t *testing.T) {
+	t.Parallel()
+
+	sm, params, tearDown := requestTestManager(t)
+	defer tearDown()
+	owner, ownerRemote, cleanupOwner := connectSyncTestPeer(t, params, 0)
+	defer cleanupOwner()
+	departing, _, cleanupDeparting := connectSyncTestPeer(t, params, 1)
+	defer cleanupDeparting()
+	honest, honestRemote, cleanupHonest := connectSyncTestPeer(t, params, 2)
+	defer cleanupHonest()
+	sm.peerStates[owner] = newRequestTestState()
+	sm.peerStates[departing] = newRequestTestState()
+	honestState := newRequestTestState()
+	sm.peerStates[honest] = honestState
+
+	hash := chainhash.Hash{0x59}
+	iv := wire.NewInvVect(wire.InvTypeBlock, &hash)
+	announceInv(t, sm, owner, iv)
+	requireGetData(t, ownerRemote, params, hash)
+	announceInv(t, sm, departing, iv)
+	require.True(t, sm.blockRequests[hash].backup == departing)
+
+	departing.Disconnect()
+	announceInv(t, sm, honest, iv)
+	require.True(t, sm.blockRequests[hash].backup == honest,
+		"a disconnected backup retained the second-announcer slot")
+
+	response := wire.NewHnsMsgNotFound()
+	require.NoError(t, response.AddInvVect(iv))
+	sm.handleNotFoundMsg(&notFoundMsg{notFound: response, peer: owner})
+	require.True(t, sm.blockRequests[hash].peer == honest,
+		"the request was not retried from the live backup")
+	require.Contains(t, honestState.requestedBlocks, hash)
+	requireGetData(t, honestRemote, params, hash)
+}
