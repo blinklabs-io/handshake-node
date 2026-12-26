@@ -772,6 +772,26 @@ func TestDisconnectBeforeAssociateConnection(t *testing.T) {
 	}
 }
 
+// TestDoneClosesOnDisconnect verifies that Done is open for a peer that has no
+// connection yet and is closed once Disconnect returns.
+func TestDoneClosesOnDisconnect(t *testing.T) {
+	t.Parallel()
+
+	p := peer.NewInboundPeer(&peer.Config{})
+	select {
+	case <-p.Done():
+		t.Fatal("Done closed before Disconnect")
+	default:
+	}
+
+	p.Disconnect()
+	select {
+	case <-p.Done():
+	default:
+		t.Fatal("Done still open after Disconnect")
+	}
+}
+
 // TestAssociateConnectionDisconnectRace verifies that concurrent association
 // and disconnection close the transferred connection exactly once.
 func TestAssociateConnectionDisconnectRace(t *testing.T) {

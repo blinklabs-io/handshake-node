@@ -3207,6 +3207,14 @@ func (p *Peer) AssociateConnection(conn net.Conn) {
 	p.lifecycleMtx.Unlock()
 }
 
+// Done returns a channel that is closed as soon as Disconnect is called or the
+// connection is lost, before the peer's goroutines have exited.  Unlike
+// Connected it is false for a peer that has not yet been associated with a
+// connection, so it identifies only a peer that is going away.
+func (p *Peer) Done() <-chan struct{} {
+	return p.quit
+}
+
 // WaitForDisconnect waits until the peer has disconnected and its connection
 // and protocol handler goroutines have exited.  This will happen if either the
 // local or remote side has disconnected or the peer is forcibly disconnected

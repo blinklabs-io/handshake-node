@@ -1,0 +1,202 @@
+// Copyright (c) 2024-2026 Blink Labs Software
+// Use of this source code is governed by an ISC
+// license that can be found in the LICENSE file.
+
+package netsync
+
+import (
+	"testing"
+	"time"
+
+	"github.com/blinklabs-io/handshake-node/chaincfg"
+	"github.com/blinklabs-io/handshake-node/chaincfg/chainhash"
+	"github.com/blinklabs-io/handshake-node/peer"
+	"github.com/blinklabs-io/handshake-node/wire"
+	"github.com/stretchr/testify/require"
+)
+
+// TestOwnerLossRetriesSecondAnnouncer checks that a notfound reply or the
+// departure of the peer that owns a request asks the second announcer for the
+// hash without another inventory announcement.
+func TestOwnerLossRetriesSecondAnnouncer(t *testing.T) {
+	t.Parallel()
+
+	for _, invType := range []wire.InvType{wire.InvTypeBlock, wire.InvTypeTx} {
+		for _, notFound := range []bool{false, true} {
+			name := "block"
+			if invType == wire.InvTypeTx {
+				name = "transaction"
+			}
+			if notFound {
+				name += "_notfound"
+			} else {
+				name += "_disconnect"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+
+				sm, params, tearDown := requestTestManager(t)
+				defer tearDown()
+				owner, ownerRemote, cleanupOwner :=
+					connectSyncTestPeer(t, params, 0)
+				defer cleanupOwner()
+				backup, backupRemote, cleanupBackup :=
+					connectSyncTestPeer(t, params, 1)
+				defer cleanupBackup()
+				sm.peerStates[owner] = newRequestTestState()
+				backupState := newRequestTestState()
+				sm.peerStates[backup] = backupState
+
+				hash := chainhash.Hash{0x55}
+				iv := wire.NewInvVect(invType, &hash)
+				announceInv(t, sm, owner, iv)
+				requireGetData(t, ownerRemote, params, hash)
+				announceInv(t, sm, backup, iv)
+
+				requests, local := sm.blockRequests, backupState.requestedBlocks
+				if invType == wire.InvTypeTx {
+					requests, local = sm.txRequests, backupState.requestedTxns
+				}
+				require.True(t, requests[hash].backup == backup)
+
+				if notFound {
+					response := wire.NewHnsMsgNotFound()
+					require.NoError(t, response.AddInvVect(iv))
+					sm.handleNotFoundMsg(&notFoundMsg{
+						notFound: response, peer: owner,
+					})
+				} else {
+					sm.handleDonePeerMsg(owner)
+				}
+
+				require.True(t, requests[hash].peer == backup,
+					"the second announcer was not asked after owner loss")
+				require.Contains(t, local, hash)
+				requireGetData(t, backupRemote, params, hash)
+			})
+		}
+	}
+}
+
+// TestOwnerLossRetriesDuringStall checks that a stall sample that releases the
+// sync peer's block request asks the second announcer for it.
+func TestOwnerLossRetriesDuringStall(t *testing.T) {
+	t.Parallel()
+
+	sm, params, tearDown := requestTestManager(t)
+	defer tearDown()
+	owner, ownerRemote, cleanupOwner := connectSyncTestPeer(t, params, 0)
+	defer cleanupOwner()
+	backup, backupRemote, cleanupBackup := connectSyncTestPeer(t, params, 1)
+	defer cleanupBackup()
+	sm.peerStates[owner] = newRequestTestState()
+	sm.peerStates[backup] = newRequestTestState()
+
+	hash := chainhash.Hash{0x56}
+	iv := wire.NewInvVect(wire.InvTypeBlock, &hash)
+	announceInv(t, sm, owner, iv)
+	requireGetData(t, ownerRemote, params, hash)
+	announceInv(t, sm, backup, iv)
+
+	sm.syncPeer = owner
+	sm.lastProgressTime = time.Now().Add(-maxStallDuration - time.Minute)
+	sm.handleStallSample()
+
+	require.True(t, sm.blockRequests[hash].peer == backup,
+		"stall rotation did not ask the second announcer")
+	requireGetData(t, backupRemote, params, hash)
+}
+
+// TestLateOwnerEventCannotDeleteReplacement checks that a notfound reply or
+// disconnect from the old owner cannot erase the request a replacement peer
+// now holds after a stall sample released it.
+func TestLateOwnerEventCannotDeleteReplacement(t *testing.T) {
+	t.Parallel()
+
+	sm, params, tearDown := requestTestManager(t)
+	defer tearDown()
+	owner, ownerRemote, cleanupOwner := connectSyncTestPeer(t, params, 0)
+	defer cleanupOwner()
+	honest, honestRemote, cleanupHonest := connectSyncTestPeer(t, params, 1)
+	defer cleanupHonest()
+	sm.peerStates[owner] = newRequestTestState()
+	sm.peerStates[honest] = newRequestTestState()
+
+	hash := chainhash.Hash{0x57}
+	iv := wire.NewInvVect(wire.InvTypeBlock, &hash)
+	announceInv(t, sm, owner, iv)
+	requireGetData(t, ownerRemote, params, hash)
+	announceInv(t, sm, honest, iv)
+	require.True(t, sm.blockRequests[hash].peer == owner)
+
+	sm.syncPeer = owner
+	sm.lastProgressTime = time.Now().Add(-maxStallDuration - time.Minute)
+	sm.handleStallSample()
+	announceInv(t, sm, honest, iv)
+	require.True(t, sm.blockRequests[hash].peer == honest)
+	requireGetData(t, honestRemote, params, hash)
+
+	response := wire.NewHnsMsgNotFound()
+	require.NoError(t, response.AddInvVect(iv))
+	sm.handleNotFoundMsg(&notFoundMsg{notFound: response, peer: owner})
+	require.Contains(t, sm.requestedBlocks, hash,
+		"a late notfound from the old owner erased the replacement request")
+	require.True(t, sm.blockRequests[hash].peer == honest)
+
+	sm.handleDonePeerMsg(owner)
+	require.Contains(t, sm.requestedBlocks, hash,
+		"a late disconnect of the old owner erased the replacement request")
+	require.Contains(t, sm.peerStates[honest].requestedBlocks, hash)
+}
+
+// TestOwnerLossDuringIBDDoesNotRetry checks that releasing an owner's request
+// while the node is in initial block download does not ask the second
+// announcer, the same rule an expired request follows.
+func TestOwnerLossDuringIBDDoesNotRetry(t *testing.T) {
+	t.Parallel()
+
+	sm, params, tearDown := requestTestManager(t)
+	defer tearDown()
+	owner, ownerRemote, cleanupOwner := connectSyncTestPeer(t, params, 0)
+	defer cleanupOwner()
+	backup, _, cleanupBackup := connectSyncTestPeer(t, params, 1)
+	defer cleanupBackup()
+	sm.peerStates[owner] = newRequestTestState()
+	backupState := newRequestTestState()
+	sm.peerStates[backup] = backupState
+
+	hash := chainhash.Hash{0x58}
+	iv := wire.NewInvVect(wire.InvTypeBlock, &hash)
+	announceInv(t, sm, owner, iv)
+	requireGetData(t, ownerRemote, params, hash)
+	announceInv(t, sm, backup, iv)
+
+	sm.ibdMode = true
+	sm.handleDonePeerMsg(owner)
+
+	require.NotContains(t, sm.requestedBlocks, hash)
+	require.Empty(t, backupState.requestedBlocks)
+	require.Empty(t, backupState.requestQueue)
+}
+
+// TestFetchHigherPeersSkipsDisconnectedPeer checks that a peer that has
+// disconnected but whose done event is still queued is not offered as a sync
+// peer, so rotation cannot select the peer it just dropped.
+func TestFetchHigherPeersSkipsDisconnectedPeer(t *testing.T) {
+	t.Parallel()
+
+	params := chaincfg.RegressionNetParams
+	params.Checkpoints = nil
+	sm, tearDown := makeMockSyncManager(t, &params)
+	defer tearDown()
+	departed := newSyncCandidate(t, sm, 5)
+	live := newSyncCandidate(t, sm, 5)
+
+	require.ElementsMatch(t, []*peer.Peer{departed, live},
+		sm.fetchHigherPeers(0))
+	departed.Disconnect()
+	got := sm.fetchHigherPeers(0)
+	require.Len(t, got, 1)
+	require.True(t, got[0] == live,
+		"a disconnected peer was offered as a sync candidate")
+}

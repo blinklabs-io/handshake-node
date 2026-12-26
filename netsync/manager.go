@@ -314,6 +314,14 @@ func (sm *SyncManager) findNextHeaderCheckpoint(height int32) *chaincfg.Checkpoi
 func (sm *SyncManager) fetchHigherPeers(height int32) []*peerpkg.Peer {
 	higherPeers := make([]*peerpkg.Peer, 0, len(sm.peerStates))
 	for peer, state := range sm.peerStates {
+		// A disconnected peer stays in peerStates until its done event is
+		// processed.  Do not select it again during rotation.
+		select {
+		case <-peer.Done():
+			continue
+		default:
+		}
+
 		if !state.syncCandidate {
 			continue
 		}
@@ -435,12 +443,14 @@ func (sm *SyncManager) failActiveQueuedRequest(peer *peerpkg.Peer,
 	if peer != sm.syncPeer {
 		return
 	}
+	retries := make(map[*peerpkg.Peer][]*wire.InvVect)
 	if state := sm.peerStates[peer]; state != nil {
-		sm.clearRequestedState(state)
+		sm.clearRequestedState(peer, state, retries)
 	}
 	sm.syncPeer = nil
 	sm.deferredSyncRequest = nil
 	sm.startSync()
+	sm.retryRequests(retries)
 }
 
 func (sm *SyncManager) retryActiveSyncRequest() {
@@ -652,10 +662,12 @@ func (sm *SyncManager) handleStallSample() {
 		return
 	}
 
-	sm.clearRequestedState(state)
+	retries := make(map[*peerpkg.Peer][]*wire.InvVect)
+	sm.clearRequestedState(sm.syncPeer, state, retries)
 
 	disconnectSyncPeer := sm.shouldDCStalledSyncPeer()
 	sm.updateSyncPeer(disconnectSyncPeer)
+	sm.retryRequests(retries)
 }
 
 // expireRequests releases block and transaction requests that their owner has
@@ -697,15 +709,29 @@ func (sm *SyncManager) expireRequests(now time.Time) {
 			if isBlock && owner == sm.syncPeer {
 				owner.Disconnect()
 			}
-			if request.backup != nil {
-				retries[request.backup] = append(retries[request.backup],
-					wire.NewInvVect(request.backupType, &hash))
-			}
+			addRequestRetry(retries, hash, request)
 		}
 	}
 	collect(sm.blockRequests, sm.requestedBlocks, true)
 	collect(sm.txRequests, sm.requestedTxns, false)
+	sm.retryRequests(retries)
+}
 
+// addRequestRetry records the backup announcer of a released request as the
+// peer to ask for the hash instead.
+func addRequestRetry(retries map[*peerpkg.Peer][]*wire.InvVect,
+	hash chainhash.Hash, request inFlightRequest) {
+
+	if request.backup == nil {
+		return
+	}
+	retries[request.backup] = append(retries[request.backup],
+		wire.NewInvVect(request.backupType, &hash))
+}
+
+// retryRequests asks each backup announcer for the inventory released from its
+// owner.
+func (sm *SyncManager) retryRequests(retries map[*peerpkg.Peer][]*wire.InvVect) {
 	// Inventory learned during IBD is not requested from announcers.
 	if sm.ibdMode {
 		return
@@ -795,34 +821,55 @@ func (sm *SyncManager) handleDonePeerMsg(peer *peerpkg.Peer) {
 
 	log.Infof("Lost peer %s", peer)
 
-	sm.clearRequestedState(state)
+	retries := make(map[*peerpkg.Peer][]*wire.InvVect)
+	sm.clearRequestedState(peer, state, retries)
 
 	if peer == sm.syncPeer {
 		// Update the sync peer. The server has already disconnected the
 		// peer before signaling to the sync manager.
 		sm.updateSyncPeer(false)
 	}
+	sm.retryRequests(retries)
 }
 
-// clearRequestedState wipes all expected transactions and blocks from the sync
-// manager's requested maps that were requested under a peer's sync state, This
-// allows them to be rerequested by a subsequent sync peer.
-func (sm *SyncManager) clearRequestedState(state *peerSyncState) {
-	// Remove requested transactions from the global map so that they will
-	// be fetched from elsewhere next time we get an inv.
-	for txHash := range state.requestedTxns {
-		delete(sm.requestedTxns, txHash)
-	}
+// releaseRequest drops a global request and records its backup announcer in
+// retries.  A request without an owner entry has no backup to ask.
+func (sm *SyncManager) releaseRequest(hash chainhash.Hash,
+	global map[chainhash.Hash]struct{},
+	info map[chainhash.Hash]inFlightRequest,
+	retries map[*peerpkg.Peer][]*wire.InvVect) {
 
-	// Remove requested blocks from the global map so that they will be
-	// fetched from elsewhere next time we get an inv.
+	request, tracked := info[hash]
+	delete(global, hash)
+	delete(info, hash)
+	if tracked {
+		addRequestRetry(retries, hash, request)
+	}
+}
+
+// clearRequestedState empties a peer's requested maps and releases the matching
+// global requests so another peer can be asked for them.  Emptying the peer's
+// own maps matters as much as the global ones: a late notfound from this peer
+// must find nothing to release once a replacement peer holds the request.  The
+// backup announcer of each released request is recorded in retries.
+func (sm *SyncManager) clearRequestedState(peer *peerpkg.Peer,
+	state *peerSyncState, retries map[*peerpkg.Peer][]*wire.InvVect) {
+
+	for txHash := range state.requestedTxns {
+		delete(state.requestedTxns, txHash)
+		sm.releaseRequest(txHash, sm.requestedTxns, sm.txRequests,
+			retries)
+	}
 	for blockHash := range state.requestedBlocks {
-		delete(sm.requestedBlocks, blockHash)
+		delete(state.requestedBlocks, blockHash)
+		sm.releaseRequest(blockHash, sm.requestedBlocks,
+			sm.blockRequests, retries)
 	}
 
 	// Remove requested claim and airdrop proofs from the global map so that
 	// they will be fetched from elsewhere next time we get an inv.
 	for proofHash := range state.requestedProofs {
+		delete(state.requestedProofs, proofHash)
 		delete(sm.requestedProofs, proofHash)
 	}
 }
@@ -1528,6 +1575,7 @@ func (sm *SyncManager) handleNotFoundMsg(nfmsg *notFoundMsg) {
 	}
 	sm.ensureRequestedProofMaps(state)
 
+	retries := make(map[*peerpkg.Peer][]*wire.InvVect)
 	missingSyncBlock := false
 	for _, inv := range nfmsg.notFound.InvVects() {
 		// verify the hash was actually announced by the peer
@@ -1538,7 +1586,8 @@ func (sm *SyncManager) handleNotFoundMsg(nfmsg *notFoundMsg) {
 		case wire.InvTypeBlock:
 			if _, exists := state.requestedBlocks[inv.Hash]; exists {
 				delete(state.requestedBlocks, inv.Hash)
-				delete(sm.requestedBlocks, inv.Hash)
+				sm.releaseRequest(inv.Hash, sm.requestedBlocks,
+					sm.blockRequests, retries)
 				if sm.ibdMode && peer == sm.syncPeer {
 					missingSyncBlock = true
 				}
@@ -1549,7 +1598,8 @@ func (sm *SyncManager) handleNotFoundMsg(nfmsg *notFoundMsg) {
 		case wire.InvTypeTx:
 			if _, exists := state.requestedTxns[inv.Hash]; exists {
 				delete(state.requestedTxns, inv.Hash)
-				delete(sm.requestedTxns, inv.Hash)
+				sm.releaseRequest(inv.Hash, sm.requestedTxns, sm.txRequests,
+					retries)
 			}
 
 		case wire.InvTypeClaim:
@@ -1561,6 +1611,8 @@ func (sm *SyncManager) handleNotFoundMsg(nfmsg *notFoundMsg) {
 			}
 		}
 	}
+
+	sm.retryRequests(retries)
 
 	if missingSyncBlock {
 		log.Warnf("Sync peer %s could not provide a requested "+
