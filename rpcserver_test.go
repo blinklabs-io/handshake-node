@@ -2377,3 +2377,25 @@ func TestHandleGetBlockNilVerbosityUsesDefault(t *testing.T) {
 		}
 	}
 }
+
+// TestLimitedUserCannotScanNetworkHashrate keeps whole-chain scans behind
+// administrator credentials while preserving the administrator RPC.
+//
+// Not t.Parallel: newGBTTestRPCServer swaps package-level loggers.
+func TestLimitedUserCannotScanNetworkHashrate(t *testing.T) {
+	server, _ := newGBTTestRPCServer(t, &gbtTestTxSource{})
+	request, err := hnsjson.NewRequest(hnsjson.RpcVersion1, 1,
+		"getnetworkhashps", []any{120, 0})
+	require.NoError(t, err)
+
+	var limited hnsjson.Response
+	require.NoError(t, json.Unmarshal(
+		server.processRequest(request, false, nil), &limited))
+	require.NotNil(t, limited.Error)
+	require.Contains(t, limited.Error.Message, "not authorized")
+
+	var admin hnsjson.Response
+	require.NoError(t, json.Unmarshal(
+		server.processRequest(request, true, nil), &admin))
+	require.Nil(t, admin.Error)
+}
