@@ -1308,13 +1308,9 @@ func (b *BlockChain) resetBestHeaderIfInvalid() {
 		b.index.SetStatusFlags(node, statusInvalidAncestor)
 	}
 
-	bestValid := b.bestChain.Tip()
-	if parent := invalidAncestor.parent; parent != nil &&
-		parent.workSum.Cmp(bestValid.workSum) > 0 {
-
-		bestValid = parent
-	}
-	b.bestHeader.SetTip(bestValid)
+	// Reselect across every valid header tip, so a valid header-only branch
+	// with more work than the failed block's parent is kept.
+	b.updateBestHeaderForInvalidation()
 }
 
 // connectBestChain handles connecting the passed block to the chain while

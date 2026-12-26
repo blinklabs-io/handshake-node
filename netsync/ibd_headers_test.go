@@ -127,6 +127,41 @@ func TestInvalidBlockDoesNotRemainBestHeader(t *testing.T) {
 	require.Equal(t, *params.GenesisHash, bestHash)
 }
 
+// TestInvalidBlockReselectsValidHeaderBranch verifies that when the failed
+// branch leaves the best header chain, a valid header-only branch with more
+// work than the failed block's parent becomes the best header.
+func TestInvalidBlockReselectsValidHeaderBranch(t *testing.T) {
+	t.Parallel()
+
+	params := chaincfg.RegressionNetParams
+	params.Checkpoints = nil
+	sm, tearDown := makeMockSyncManager(t, &params)
+	defer tearDown()
+
+	bad := overpayingBlock(t, &params, generateTestBlocks(t, &params, 1)[0])
+	kids := generateTestBlocksFrom(t, &params, *bad.Hash(),
+		bad.MsgBlock().Header.Timestamp, 1, 2, 0)
+	valid := generateTestBlocksFrom(t, &params, *params.GenesisHash,
+		params.GenesisBlock.Header.Timestamp, 0, 2, 1)
+	headers := append([]*hnsutil.Block{bad}, kids...)
+	headers = append(headers, valid...)
+	for _, block := range headers {
+		_, err := sm.chain.ProcessBlockHeader(
+			&block.MsgBlock().Header, blockchain.BFNone, false)
+		require.NoError(t, err)
+	}
+	_, bestHeight := sm.chain.BestHeader()
+	require.Equal(t, int32(3), bestHeight)
+
+	_, _, err := sm.chain.ProcessBlock(bad, blockchain.BFNone)
+	require.Error(t, err)
+
+	bestHash, bestHeight := sm.chain.BestHeader()
+	require.Equal(t, int32(2), bestHeight,
+		"the best header must move to the valid header branch")
+	require.Equal(t, *valid[1].Hash(), bestHash)
+}
+
 // TestInvalidSideBranchCannotExtendHeaders verifies that a failed
 // reorganization marks the header-only descendants of the failed block
 // invalid, so a later header cannot promote that branch with more work.
