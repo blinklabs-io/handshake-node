@@ -23,10 +23,10 @@ import (
 	"github.com/blinklabs-io/handshake-node/blockchain"
 	"github.com/blinklabs-io/handshake-node/chaincfg"
 	"github.com/blinklabs-io/handshake-node/chaincfg/chainhash"
+	"github.com/blinklabs-io/handshake-node/internal/lru"
 	"github.com/blinklabs-io/handshake-node/wire"
 	"github.com/btcsuite/go-socks/socks"
 	"github.com/davecgh/go-spew/spew"
-	"github.com/decred/dcrd/lru"
 )
 
 const (
@@ -128,7 +128,7 @@ var (
 
 	// sentNonces houses the unique nonces that are generated when pushing
 	// version messages that are used to detect self connections.
-	sentNonces = lru.NewCache(50)
+	sentNonces = lru.NewSet[uint64](50)
 
 	// legacyOnWriteWorkspaceBudget bounds concrete message reconstruction for
 	// legacy OnWrite observers across all peers without making the serialized
@@ -668,7 +668,7 @@ type Peer struct {
 
 	wireEncoding wire.MessageEncoding
 
-	knownInventory     lru.Cache
+	knownInventory     *lru.Set[wire.InvVect]
 	prepareMtx         sync.Mutex
 	queueMtx           sync.Mutex
 	queueEnqueueWg     sync.WaitGroup
@@ -754,7 +754,7 @@ func (p *Peer) UpdateLastAnnouncedBlock(blkHash *chainhash.Hash) {
 // This function is safe for concurrent access.
 func (p *Peer) AddKnownInventory(invVect *wire.InvVect) {
 	if invVect != nil {
-		p.knownInventory.Add(*invVect)
+		p.knownInventory.Put(*invVect)
 	}
 }
 
@@ -2935,7 +2935,7 @@ func (p *Peer) localVersionMsg() (*wire.HnsMsgVersion, error) {
 	// detected.  This is accomplished by adding it to a size-limited map of
 	// recently seen nonces.
 	nonce := uint64(rand.Int63())
-	sentNonces.Add(nonce)
+	sentNonces.Put(nonce)
 
 	msg := &wire.HnsMsgVersion{
 		Version:  p.cfg.ProtocolVersion,
@@ -3261,7 +3261,7 @@ func newPeerBase(origCfg *Config, inbound bool) *Peer {
 	p := Peer{
 		inbound:            inbound,
 		wireEncoding:       wire.BaseEncoding,
-		knownInventory:     lru.NewCache(maxKnownInventory),
+		knownInventory:     lru.NewSet[wire.InvVect](maxKnownInventory),
 		queuedInventorySet: make(map[wire.InvVect]struct{}),
 		maxQueuedMessages:  cfg.MaxOutboundQueueMessages,
 		maxQueuedInventory: cfg.MaxOutboundInventory,
