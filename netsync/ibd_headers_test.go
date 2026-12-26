@@ -209,3 +209,75 @@ func TestInvalidSideBranchCannotExtendHeaders(t *testing.T) {
 	require.Equal(t, int32(4), bestHeight)
 	require.Equal(t, *honest[3].Hash(), bestHash)
 }
+
+// TestIBDContinuesLowerWorkBatchAtAdvertisedHeight verifies that a full
+// lower-work header batch is continued from its own last header even when the
+// sync peer's advertised height does not exceed the best header, and that the
+// known headers do not count as progress.
+func TestIBDContinuesLowerWorkBatchAtAdvertisedHeight(t *testing.T) {
+	t.Parallel()
+
+	params := chaincfg.RegressionNetParams
+	params.Checkpoints = nil
+	const count = wire.MaxBlockHeadersPerMsg
+	honest := generateTestBlocks(t, &params, count)
+	fork := generateTestBlocksFrom(t, &params, *params.GenesisHash,
+		time.Time{}, 0, count, 1)
+
+	sm, tearDown := makeMockSyncManager(t, &params)
+	defer tearDown()
+	for _, block := range honest {
+		_, err := sm.chain.ProcessBlockHeader(
+			&block.MsgBlock().Header, blockchain.BFNone, false)
+		require.NoError(t, err)
+	}
+	syncPeer, remote := checkpointTestPeer(t, sm, &params, count)
+	sm.ibdMode = true
+
+	sm.lastProgressTime = time.Time{}
+	sm.handleHeadersMsg(&headersMsg{
+		headers: headersFor(t, fork...), peer: syncPeer,
+	})
+	bestHash, _ := sm.chain.BestHeader()
+	require.Equal(t, *honest[count-1].Hash(), bestHash)
+	requireGetHeaders(t, remote, &params, *fork[count-1].Hash())
+	require.True(t, sm.lastProgressTime.IsZero(),
+		"a lower-work batch must not refresh the stall timer")
+}
+
+// TestInvalidBlockReselectsValidPrefixOfInvalidatedBranch verifies that the
+// best header can move to a valid header whose only children are invalid,
+// rather than falling back to the validated tip.
+func TestInvalidBlockReselectsValidPrefixOfInvalidatedBranch(t *testing.T) {
+	t.Parallel()
+
+	params := chaincfg.RegressionNetParams
+	params.Checkpoints = nil
+	sm, tearDown := makeMockSyncManager(t, &params)
+	defer tearDown()
+
+	bad := overpayingBlock(t, &params, generateTestBlocks(t, &params, 1)[0])
+	kids := generateTestBlocksFrom(t, &params, *bad.Hash(),
+		bad.MsgBlock().Header.Timestamp, 1, 2, 0)
+	other := generateTestBlocksFrom(t, &params, *params.GenesisHash,
+		params.GenesisBlock.Header.Timestamp, 0, 3, 1)
+	headers := append([]*hnsutil.Block{bad}, kids...)
+	headers = append(headers, other...)
+	for _, block := range headers {
+		_, err := sm.chain.ProcessBlockHeader(
+			&block.MsgBlock().Header, blockchain.BFNone, false)
+		require.NoError(t, err)
+	}
+	bestHash, bestHeight := sm.chain.BestHeader()
+	require.Equal(t, int32(3), bestHeight)
+	require.Equal(t, *kids[1].Hash(), bestHash)
+
+	require.NoError(t, sm.chain.InvalidateBlock(other[2].Hash()))
+	_, _, err := sm.chain.ProcessBlock(bad, blockchain.BFNone)
+	require.Error(t, err)
+
+	bestHash, bestHeight = sm.chain.BestHeader()
+	require.Equal(t, int32(2), bestHeight,
+		"the best header must move to the valid prefix of the other branch")
+	require.Equal(t, *other[1].Hash(), bestHash)
+}

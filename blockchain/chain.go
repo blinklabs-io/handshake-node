@@ -2095,23 +2095,25 @@ func (b *BlockChain) updateBestHeaderForInvalidation() {
 		return
 	}
 
-	candidates := b.index.InactiveTips(b.bestHeader)
-	for node := b.bestHeader.Tip(); node != nil; node = node.parent {
-		if !b.index.NodeStatus(node).KnownInvalid() {
-			candidates = append(candidates, node)
-			break
-		}
-	}
-
+	// Each candidate is replaced by its first valid ancestor, so a valid
+	// header whose children are all invalid stays eligible.
 	var bestTip *blockNode
-	for _, tip := range candidates {
-		if b.index.NodeStatus(tip).KnownInvalid() {
-			continue
-		}
-		if bestTip == nil || tip.workSum.Cmp(bestTip.workSum) > 0 {
-			bestTip = tip
+	consider := func(node *blockNode) {
+		for ; node != nil; node = node.parent {
+			if b.index.NodeStatus(node).KnownInvalid() {
+				continue
+			}
+			if bestTip == nil || node.workSum.Cmp(bestTip.workSum) > 0 {
+				bestTip = node
+			}
+			return
 		}
 	}
+	for _, tip := range b.index.InactiveTips(b.bestHeader) {
+		consider(tip)
+	}
+	consider(b.bestHeader.Tip())
+	consider(b.bestChain.Tip())
 
 	if bestTip != nil {
 		b.bestHeader.SetTip(bestTip)

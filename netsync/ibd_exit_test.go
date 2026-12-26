@@ -5,6 +5,7 @@
 package netsync
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -169,4 +170,58 @@ func TestUnverifiedHeightKeepsIBDGuardForDivergentHeaders(t *testing.T) {
 	announceInv(t, sm, syncPeer, wire.NewInvVect(wire.InvTypeBlock, &hash))
 	require.NotContains(t, sm.peerStates[syncPeer].requestedBlocks, hash,
 		"inventory must stay ignored while a header branch needs blocks")
+}
+
+// TestQueueFailureOfSyncPeerExitsIBDAtTip verifies that dropping the sync peer
+// after a failed queued request ends IBD at an aligned current tip, as losing
+// the peer does.
+func TestQueueFailureOfSyncPeerExitsIBDAtTip(t *testing.T) {
+	t.Parallel()
+
+	params := chaincfg.RegressionNetParams
+	params.Checkpoints = nil
+	sm, tearDown := makeMockSyncManager(t, &params)
+	defer tearDown()
+	addCurrentTip(t, sm, &params, *params.GenesisHash, 0)
+
+	stalled := newSyncCandidate(t, sm, 2)
+	sm.startSync()
+	require.Same(t, stalled, sm.syncPeer)
+	require.True(t, sm.ibdMode)
+
+	sm.failActiveQueuedRequest(stalled, "getheaders",
+		errors.New("queue closed"), nil)
+	require.Nil(t, sm.syncPeer)
+	require.False(t, sm.ibdMode,
+		"IBD must end when the dropped sync peer leaves an aligned tip")
+}
+
+// TestConnectedBlockCleansMempoolBehindKnownHeaders verifies that a connected
+// block still cleans the mempool while known headers are ahead of it.
+func TestConnectedBlockCleansMempoolBehindKnownHeaders(t *testing.T) {
+	t.Parallel()
+
+	params := chaincfg.RegressionNetParams
+	params.Checkpoints = nil
+	sm, tearDown := makeMockSyncManager(t, &params)
+	defer tearDown()
+	tip := addCurrentTip(t, sm, &params, *params.GenesisHash, 0)
+	next := generateTestBlocksFrom(t, &params, *tip.Hash(),
+		tip.MsgBlock().Header.Timestamp, 1, 1, 0)[0]
+	_, err := sm.chain.ProcessBlockHeader(
+		&next.MsgBlock().Header, blockchain.BFNone, false)
+	require.NoError(t, err)
+	require.False(t, sm.current())
+
+	txPool, block := coinbaseProofPoolAndBlock(t)
+	sm.txMemPool = txPool
+	sm.handleBlockchainNotification(&blockchain.Notification{
+		Type: blockchain.NTBlockConnected,
+		Data: block,
+	})
+
+	proofs, err := txPool.CoinbaseProofs(1)
+	require.NoError(t, err)
+	require.Empty(t, proofs,
+		"a connected block must clean the mempool behind known headers")
 }
