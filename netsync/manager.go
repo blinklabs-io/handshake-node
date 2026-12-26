@@ -2125,10 +2125,12 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 
 	// A block has been connected to the main block chain.
 	case blockchain.NTBlockConnected:
-		// Don't attempt to update the mempool if we're not current.
-		// The mempool is empty and the fee estimator is useless unless
-		// we're caught up.
-		if !sm.current() {
+		// A disconnect can repopulate the pool before we catch up, and
+		// a claim or airdrop proof or a local submission can sit in it,
+		// so only an empty pool lets us skip the cleanup.  The fee
+		// estimator is useless unless we're caught up.
+		isCurrent := sm.current()
+		if !isCurrent && (sm.txMemPool == nil || sm.txMemPool.IsEmpty()) {
 			return
 		}
 
@@ -2181,7 +2183,7 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 		}
 
 		// Register block with the fee estimator, if it exists.
-		if sm.feeEstimator != nil {
+		if isCurrent && sm.feeEstimator != nil {
 			err := sm.feeEstimator.RegisterBlock(block)
 
 			// If an error is somehow generated then the fee estimator

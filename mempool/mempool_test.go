@@ -3545,3 +3545,73 @@ func TestRBF(t *testing.T) {
 		}
 	}
 }
+
+// TestTxPoolIsEmpty verifies that IsEmpty reflects main-pool, orphan-pool and
+// coinbase-proof-pool membership across insertion and removal.
+func TestTxPoolIsEmpty(t *testing.T) {
+	t.Parallel()
+
+	harness, outputs, err := newPoolHarness(&chaincfg.MainNetParams)
+	if err != nil {
+		t.Fatalf("unable to create test pool: %v", err)
+	}
+	chainedTxns, err := harness.CreateTxChain(outputs[0], 2)
+	if err != nil {
+		t.Fatalf("unable to create transaction chain: %v", err)
+	}
+	pool := harness.txPool
+	if !pool.IsEmpty() {
+		t.Fatal("new pool is not empty")
+	}
+
+	// Only the child is inserted, so it enters the orphan pool.
+	if _, err := pool.ProcessTransaction(chainedTxns[1], true, false,
+		0); err != nil {
+
+		t.Fatalf("ProcessTransaction orphan: %v", err)
+	}
+	if pool.Count() != 0 {
+		t.Fatalf("main pool count = %d, want 0", pool.Count())
+	}
+	if pool.IsEmpty() {
+		t.Fatal("pool with an orphan reports empty")
+	}
+	pool.RemoveOrphan(chainedTxns[1])
+	if !pool.IsEmpty() {
+		t.Fatal("pool is not empty after the orphan was removed")
+	}
+
+	if _, err := pool.ProcessTransaction(chainedTxns[0], false, false,
+		0); err != nil {
+
+		t.Fatalf("ProcessTransaction parent: %v", err)
+	}
+	if pool.IsEmpty() {
+		t.Fatal("pool with a transaction reports empty")
+	}
+	pool.RemoveTransaction(chainedTxns[0], false)
+	if !pool.IsEmpty() {
+		t.Fatal("pool is not empty after the transaction was removed")
+	}
+
+	// A stored claim or airdrop proof alone keeps the pool non-empty.
+	addr := wire.Address{Version: 0, Hash: make([]byte, 20)}
+	proof := mining.CoinbaseProof{
+		Witness: mempoolAirdropProof(t, 0, addr, 100, 10),
+		Output:  wire.NewTxOut(90, addr, wire.Covenant{}),
+		Fee:     10,
+	}
+	proofHash, err := pool.AddCoinbaseProof(proof)
+	if err != nil {
+		t.Fatalf("AddCoinbaseProof: %v", err)
+	}
+	if pool.IsEmpty() {
+		t.Fatal("pool with a coinbase proof reports empty")
+	}
+	if !pool.RemoveCoinbaseProof(proofHash) {
+		t.Fatal("RemoveCoinbaseProof did not remove the proof")
+	}
+	if !pool.IsEmpty() {
+		t.Fatal("pool is not empty after the proof was removed")
+	}
+}
