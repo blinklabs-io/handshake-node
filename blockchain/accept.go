@@ -91,6 +91,15 @@ func (b *BlockChain) maybeAcceptBlock(block *hnsutil.Block, flags BehaviorFlags)
 		return false, err
 	}
 
+	// A block connected without its header first, such as one from
+	// submitblock, moves the best header when it has at least as much work,
+	// so the header view stays on the validated chain.
+	if isMainChain &&
+		newNode.workSum.Cmp(b.bestHeader.Tip().workSum) >= 0 {
+
+		b.bestHeader.SetTip(newNode)
+	}
+
 	// Notify the caller that the new block was accepted into the block
 	// chain.  The caller would typically want to react by relaying the
 	// inventory to other peers.
