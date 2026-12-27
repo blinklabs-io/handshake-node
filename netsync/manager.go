@@ -187,6 +187,11 @@ type peerSyncState struct {
 	requestedTxns       map[chainhash.Hash]struct{}
 	requestedBlocks     map[chainhash.Hash]struct{}
 	requestedProofs     map[chainhash.Hash]struct{}
+
+	// releasedBlocks holds the blocks released from this peer by its last
+	// request cleanup, so a late reply from a peer that stays connected is
+	// ignored instead of treated as unrequested.
+	releasedBlocks map[chainhash.Hash]struct{}
 }
 
 // inFlightRequest records which peer owes a requested block or transaction,
@@ -740,11 +745,16 @@ func (sm *SyncManager) retryRequests(retries map[*peerpkg.Peer][]*wire.InvVect) 
 		return
 	}
 	for peer, invVects := range retries {
+		// A peer with a deferred batch still queues the released
+		// requests; the loop below sends nothing while it is pending.
 		state := sm.peerStates[peer]
-		if state == nil || state.requestRetryPending {
+		if state == nil {
 			continue
 		}
 		for _, iv := range invVects {
+			if len(state.requestQueue) >= wire.MaxInvPerMsg {
+				break
+			}
 			if haveInv, err := sm.haveInventory(iv); err != nil || haveInv {
 				continue
 			}
@@ -879,11 +889,18 @@ func (sm *SyncManager) clearRequestedState(peer *peerpkg.Peer,
 		sm.releaseRequest(txHash, sm.requestedTxns, sm.txRequests,
 			retries)
 	}
+	var released map[chainhash.Hash]struct{}
+	if len(state.requestedBlocks) > 0 {
+		released = make(map[chainhash.Hash]struct{},
+			len(state.requestedBlocks))
+	}
 	for blockHash := range state.requestedBlocks {
 		delete(state.requestedBlocks, blockHash)
+		released[blockHash] = struct{}{}
 		sm.releaseRequest(blockHash, sm.requestedBlocks,
 			sm.blockRequests, retries)
 	}
+	state.releasedBlocks = released
 
 	// Remove requested claim and airdrop proofs from the global map so that
 	// they will be fetched from elsewhere next time we get an inv.
@@ -1100,6 +1117,15 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 	// If we didn't ask for this block then the peer is misbehaving.
 	blockHash := bmsg.block.Hash()
 	if _, exists = state.requestedBlocks[*blockHash]; !exists {
+		// A late reply to a request released from this peer is ignored:
+		// another peer may hold the request now.
+		if _, released := state.releasedBlocks[*blockHash]; released {
+			delete(state.releasedBlocks, *blockHash)
+			log.Debugf("Ignoring released block %v from %s", blockHash,
+				peer)
+			return
+		}
+
 		// The regression test intentionally sends some blocks twice
 		// to test duplicate block insertion fails.  Don't disconnect
 		// the peer or ignore the block when we're in regression test

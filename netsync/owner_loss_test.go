@@ -10,6 +10,7 @@ import (
 
 	"github.com/blinklabs-io/handshake-node/chaincfg"
 	"github.com/blinklabs-io/handshake-node/chaincfg/chainhash"
+	"github.com/blinklabs-io/handshake-node/mempool"
 	"github.com/blinklabs-io/handshake-node/peer"
 	"github.com/blinklabs-io/handshake-node/wire"
 	"github.com/stretchr/testify/require"
@@ -239,4 +240,73 @@ func TestDepartingBackupDoesNotDisplaceNextAnnouncer(t *testing.T) {
 		"the request was not retried from the live backup")
 	require.Contains(t, honestState.requestedBlocks, hash)
 	requireGetData(t, honestRemote, params, hash)
+}
+
+// TestStalledPeerLateBlockIsIgnored checks that a sync peer kept connected
+// after a stall is not disconnected when it delivers a block the stall
+// released.
+func TestStalledPeerLateBlockIsIgnored(t *testing.T) {
+	t.Parallel()
+
+	params := chaincfg.RegressionNetParams
+	params.Checkpoints = nil
+	// Regression test mode accepts unrequested blocks, so use another name.
+	params.Name = "netsync-late-reply"
+	sm, tearDown := makeMockSyncManager(t, &params)
+	defer tearDown()
+	sm.txMemPool = mempool.New(&mempool.Config{})
+	tip := addCurrentTip(t, sm, &params, *params.GenesisHash, 0)
+
+	owner, ownerRemote, cleanupOwner := connectSyncTestPeer(t, &params, 1)
+	defer cleanupOwner()
+	state := newRequestTestState()
+	sm.peerStates[owner] = state
+
+	next := generateTestBlocksFrom(t, &params, *tip.Hash(),
+		tip.MsgBlock().Header.Timestamp, 1, 1, 0)[0]
+	hash := *next.Hash()
+	announceInv(t, sm, owner, wire.NewInvVect(wire.InvTypeBlock, &hash))
+	requireGetData(t, ownerRemote, &params, hash)
+
+	sm.syncPeer = owner
+	sm.lastProgressTime = time.Now().Add(-maxStallDuration - time.Minute)
+	sm.handleStallSample()
+	require.True(t, owner.Connected(),
+		"a sync peer at our height stays connected after a stall")
+	require.NotContains(t, state.requestedBlocks, hash)
+
+	sm.handleBlockMsg(&blockMsg{block: next, peer: owner})
+	require.True(t, owner.Connected(),
+		"a late reply to a released request must not disconnect the peer")
+}
+
+// TestRetryKeepsReleasedRequestWhileBackupPending checks that a released
+// request is queued for its backup announcer even while that announcer has a
+// deferred request batch.
+func TestRetryKeepsReleasedRequestWhileBackupPending(t *testing.T) {
+	t.Parallel()
+
+	sm, params, tearDown := requestTestManager(t)
+	defer tearDown()
+	owner, ownerRemote, cleanupOwner := connectSyncTestPeer(t, params, 0)
+	defer cleanupOwner()
+	backup, _, cleanupBackup := connectSyncTestPeer(t, params, 1)
+	defer cleanupBackup()
+	sm.peerStates[owner] = newRequestTestState()
+	backupState := newRequestTestState()
+	sm.peerStates[backup] = backupState
+
+	hash := chainhash.Hash{0x5d}
+	iv := wire.NewInvVect(wire.InvTypeTx, &hash)
+	announceInv(t, sm, owner, iv)
+	requireGetData(t, ownerRemote, params, hash)
+	announceInv(t, sm, backup, iv)
+	require.Same(t, backup, sm.txRequests[hash].backup)
+
+	backupState.requestRetryPending = true
+	sm.handleDonePeerMsg(owner)
+
+	require.Len(t, backupState.requestQueue, 1,
+		"the released request was dropped while the backup was pending")
+	require.Equal(t, hash, backupState.requestQueue[0].Hash)
 }
