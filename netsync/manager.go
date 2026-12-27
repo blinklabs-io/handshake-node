@@ -1439,7 +1439,9 @@ func (sm *SyncManager) handleHeadersMsg(hmsg *headersMsg) {
 		// A full batch that did not advance the best header continues
 		// even when the peer's advertised height is not above it, so a
 		// lower-work fork beyond this batch can still be found.
-		fullLowerWorkBatch := !bestAdvanced &&
+		// Only the sync peer's batches continue: a replay from another
+		// peer must not make the sync peer walk known headers again.
+		fullLowerWorkBatch := peer == sm.syncPeer && !bestAdvanced &&
 			numHeaders == wire.MaxBlockHeadersPerMsg
 		if bestHeight < sm.syncPeer.LastBlock() || fullLowerWorkBatch {
 			var locator blockchain.BlockLocator
@@ -1453,7 +1455,7 @@ func (sm *SyncManager) handleHeadersMsg(hmsg *headersMsg) {
 					return
 				}
 
-			case numHeaders == wire.MaxBlockHeadersPerMsg:
+			case fullLowerWorkBatch:
 				// Continue a lower-work fork from its last header without
 				// counting the known headers as progress.
 				lastHash := msg.Headers[numHeaders-1].BlockHash()

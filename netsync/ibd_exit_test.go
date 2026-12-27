@@ -225,3 +225,26 @@ func TestConnectedBlockCleansMempoolBehindKnownHeaders(t *testing.T) {
 	require.Empty(t, proofs,
 		"a connected block must clean the mempool behind known headers")
 }
+
+// TestSiblingHeaderAfterDirectBlockKeepsCurrent verifies that a block
+// connected without its header first moves the best header, so a sibling
+// header with equal work cannot make the validated tip look non-current.
+func TestSiblingHeaderAfterDirectBlockKeepsCurrent(t *testing.T) {
+	t.Parallel()
+
+	params := chaincfg.RegressionNetParams
+	params.Checkpoints = nil
+	sm, tearDown := makeMockSyncManager(t, &params)
+	defer tearDown()
+	tip := addCurrentTip(t, sm, &params, *params.GenesisHash, 0)
+	bestHash, _ := sm.chain.BestHeader()
+	require.Equal(t, *tip.Hash(), bestHash)
+
+	sibling := generateTestBlocksFrom(t, &params, *params.GenesisHash,
+		time.Now().Add(-time.Minute).Truncate(time.Second), 0, 1, 1)[0]
+	_, err := sm.chain.ProcessBlockHeader(
+		&sibling.MsgBlock().Header, blockchain.BFNone, false)
+	require.NoError(t, err)
+	require.True(t, sm.current(),
+		"an equal-work sibling header must not make the tip non-current")
+}

@@ -281,3 +281,36 @@ func TestInvalidBlockReselectsValidPrefixOfInvalidatedBranch(t *testing.T) {
 		"the best header must move to the valid prefix of the other branch")
 	require.Equal(t, *other[1].Hash(), bestHash)
 }
+
+// TestNonSyncPeerLowerWorkBatchDoesNotContinue verifies that a full batch of
+// known headers from a peer other than the sync peer does not make the sync
+// peer walk the headers again.
+func TestNonSyncPeerLowerWorkBatchDoesNotContinue(t *testing.T) {
+	t.Parallel()
+
+	params := chaincfg.RegressionNetParams
+	params.Checkpoints = nil
+	const count = wire.MaxBlockHeadersPerMsg
+	honest := generateTestBlocks(t, &params, count)
+
+	sm, tearDown := makeMockSyncManager(t, &params)
+	defer tearDown()
+	for _, block := range honest {
+		_, err := sm.chain.ProcessBlockHeader(
+			&block.MsgBlock().Header, blockchain.BFNone, false)
+		require.NoError(t, err)
+	}
+	other, _, cleanupOther := connectSyncTestPeer(t, &params, count)
+	defer cleanupOther()
+	sm.peerStates[other] = newRequestTestState()
+	_, remote := checkpointTestPeer(t, sm, &params, 2*count)
+	sm.ibdMode = true
+
+	sm.handleHeadersMsg(&headersMsg{
+		headers: headersFor(t, honest...), peer: other,
+	})
+	require.NoError(t, remote.SetReadDeadline(
+		time.Now().Add(200*time.Millisecond)))
+	_, msg, _, err := wire.ReadHandshakeMessageN(remote, params.Net)
+	require.Error(t, err, "the sync peer was sent %T", msg)
+}
