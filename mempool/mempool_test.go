@@ -25,6 +25,7 @@ import (
 	"github.com/blinklabs-io/handshake-node/txscript"
 	"github.com/blinklabs-io/handshake-node/wire"
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/stretchr/testify/require"
 )
 
 // fakeChain is used by the pool harness to provide generated test utxos and
@@ -3552,47 +3553,28 @@ func TestTxPoolIsEmpty(t *testing.T) {
 	t.Parallel()
 
 	harness, outputs, err := newPoolHarness(&chaincfg.MainNetParams)
-	if err != nil {
-		t.Fatalf("unable to create test pool: %v", err)
-	}
+	require.NoError(t, err, "unable to create test pool")
 	chainedTxns, err := harness.CreateTxChain(outputs[0], 2)
-	if err != nil {
-		t.Fatalf("unable to create transaction chain: %v", err)
-	}
+	require.NoError(t, err, "unable to create transaction chain")
 	pool := harness.txPool
-	if !pool.IsEmpty() {
-		t.Fatal("new pool is not empty")
-	}
+	require.True(t, pool.IsEmpty(), "new pool is not empty")
 
 	// Only the child is inserted, so it enters the orphan pool.
-	if _, err := pool.ProcessTransaction(chainedTxns[1], true, false,
-		0); err != nil {
-
-		t.Fatalf("ProcessTransaction orphan: %v", err)
-	}
-	if pool.Count() != 0 {
-		t.Fatalf("main pool count = %d, want 0", pool.Count())
-	}
-	if pool.IsEmpty() {
-		t.Fatal("pool with an orphan reports empty")
-	}
+	_, err = pool.ProcessTransaction(chainedTxns[1], true, false, 0)
+	require.NoError(t, err, "ProcessTransaction orphan")
+	require.Zero(t, pool.Count(), "main pool count")
+	require.False(t, pool.IsEmpty(), "pool with an orphan reports empty")
 	pool.RemoveOrphan(chainedTxns[1])
-	if !pool.IsEmpty() {
-		t.Fatal("pool is not empty after the orphan was removed")
-	}
+	require.True(t, pool.IsEmpty(),
+		"pool is not empty after the orphan was removed")
 
-	if _, err := pool.ProcessTransaction(chainedTxns[0], false, false,
-		0); err != nil {
-
-		t.Fatalf("ProcessTransaction parent: %v", err)
-	}
-	if pool.IsEmpty() {
-		t.Fatal("pool with a transaction reports empty")
-	}
+	_, err = pool.ProcessTransaction(chainedTxns[0], false, false, 0)
+	require.NoError(t, err, "ProcessTransaction parent")
+	require.False(t, pool.IsEmpty(),
+		"pool with a transaction reports empty")
 	pool.RemoveTransaction(chainedTxns[0], false)
-	if !pool.IsEmpty() {
-		t.Fatal("pool is not empty after the transaction was removed")
-	}
+	require.True(t, pool.IsEmpty(),
+		"pool is not empty after the transaction was removed")
 
 	// A stored claim or airdrop proof alone keeps the pool non-empty.
 	addr := wire.Address{Version: 0, Hash: make([]byte, 20)}
@@ -3602,16 +3584,11 @@ func TestTxPoolIsEmpty(t *testing.T) {
 		Fee:     10,
 	}
 	proofHash, err := pool.AddCoinbaseProof(proof)
-	if err != nil {
-		t.Fatalf("AddCoinbaseProof: %v", err)
-	}
-	if pool.IsEmpty() {
-		t.Fatal("pool with a coinbase proof reports empty")
-	}
-	if !pool.RemoveCoinbaseProof(proofHash) {
-		t.Fatal("RemoveCoinbaseProof did not remove the proof")
-	}
-	if !pool.IsEmpty() {
-		t.Fatal("pool is not empty after the proof was removed")
-	}
+	require.NoError(t, err, "AddCoinbaseProof")
+	require.False(t, pool.IsEmpty(),
+		"pool with a coinbase proof reports empty")
+	require.True(t, pool.RemoveCoinbaseProof(proofHash),
+		"RemoveCoinbaseProof did not remove the proof")
+	require.True(t, pool.IsEmpty(),
+		"pool is not empty after the proof was removed")
 }
