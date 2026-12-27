@@ -8,7 +8,6 @@ require (
 	github.com/blinklabs-io/handshake-node/hnsutil v0.0.0-00010101000000-000000000000
 	github.com/btcsuite/btcd/btcec/v2 v2.5.1
 	github.com/btcsuite/btclog v1.0.0
-	github.com/btcsuite/go-socks v0.0.0-20170105172521-4720035b7bfd
 	github.com/cloudflare/circl v1.6.5
 	github.com/davecgh/go-spew v1.1.1
 	github.com/deatil/go-cryptobin v1.1.1028
@@ -22,6 +21,7 @@ require (
 	github.com/utxorpc/go-codegen v0.19.2
 	go.uber.org/automaxprocs v1.6.0
 	golang.org/x/crypto v0.62.0
+	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
 	google.golang.org/protobuf v1.36.12
 	pgregory.net/rapid v1.3.0
@@ -35,7 +35,6 @@ require (
 	github.com/kkdai/bstream v1.0.0 // indirect
 	github.com/stretchr/objx v0.5.3 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
-	golang.org/x/net v0.65.0 // indirect
 )
 
 replace (

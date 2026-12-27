@@ -102,7 +102,11 @@ func TestBlockConnectedMempoolDuringCatchUp(t *testing.T) {
 			defer tearDown()
 			notifier := &confirmedNotifier{}
 			sm.peerNotifier = notifier
-			tip := addCurrentTip(t, sm, params, *params.GenesisHash, 0)
+			// Catching up means a stale validated tip: the genesis block
+			// is far older than the current-tip window.
+			if test.current {
+				addCurrentTip(t, sm, params, *params.GenesisHash, 0)
+			}
 
 			// The estimator starts after the tip so the connected tip does
 			// not register with it.
@@ -110,15 +114,7 @@ func TestBlockConnectedMempoolDuringCatchUp(t *testing.T) {
 				mempool.DefaultEstimateFeeMaxRollback,
 				mempool.DefaultEstimateFeeMinRegisteredBlocks,
 			)
-			if !test.current {
-				// A verified header past the validated tip.
-				next := generateTestBlocksFrom(t, params, *tip.Hash(),
-					tip.MsgBlock().Header.Timestamp, 1, 1, 0)[0]
-				_, err := sm.chain.ProcessBlockHeader(
-					&next.MsgBlock().Header, blockchain.BFNone, false)
-				require.NoError(t, err)
-			}
-			require.Equal(t, test.current, sm.current())
+			require.Equal(t, test.current, sm.chain.IsCurrent())
 
 			addr := wire.Address{Version: 0, Hash: make([]byte, 20)}
 			witness := airdropProofWitness(t, addr, 100, 10)

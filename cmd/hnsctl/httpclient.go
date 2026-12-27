@@ -16,7 +16,7 @@ import (
 	"os"
 
 	"github.com/blinklabs-io/handshake-node/hnsjson"
-	"github.com/btcsuite/go-socks/socks"
+	"github.com/blinklabs-io/handshake-node/internal/socks"
 )
 
 // newHTTPClient returns a new HTTP client that is configured according to the

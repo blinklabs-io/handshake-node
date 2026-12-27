@@ -670,10 +670,10 @@ func (view *UtxoViewpoint) fetchUtxos(cache *utxoCache, outpoints []wire.OutPoin
 	return view.fetchUtxosFromCache(cache, needed)
 }
 
-// findInputsToFetch goes through all the blocks and returns all the outpoints of
-// the entries that need to be fetched in order to validate the block.  Outpoints
-// for the entries that are already in the block are not included in the returned
-// outpoints.
+// findInputsToFetch returns the block inputs that need to be loaded from the
+// cache.  It does not add outputs created in this block to the view: those
+// become available only when their creating transaction is connected, so a
+// transaction cannot spend an output created later in the same block.
 func (view *UtxoViewpoint) findInputsToFetch(block *hnsutil.Block) []wire.OutPoint {
 	// Build a map of in-flight transactions because some of the inputs in
 	// this block could be referencing other transactions earlier in this
@@ -693,10 +693,10 @@ func (view *UtxoViewpoint) findInputsToFetch(block *hnsutil.Block) []wire.OutPoi
 			// It is acceptable for a transaction input to reference
 			// the output of another transaction in this block only
 			// if the referenced transaction comes before the
-			// current one in this block.  Add the outputs of the
-			// referenced transaction as available utxos when this
-			// is the case.  Otherwise, the utxo details are still
-			// needed.
+			// current one in this block.  This input needs no
+			// lookup; the output is added to the view when the
+			// referenced transaction is connected.  Otherwise, the
+			// utxo details are still needed.
 			//
 			// NOTE: The >= is correct here because i is one less
 			// than the actual position of the transaction within
@@ -704,9 +704,6 @@ func (view *UtxoViewpoint) findInputsToFetch(block *hnsutil.Block) []wire.OutPoi
 			originHash := &txIn.PreviousOutPoint.Hash
 			if inFlightIndex, ok := txInFlight[*originHash]; ok &&
 				i >= inFlightIndex {
-
-				originTx := transactions[inFlightIndex]
-				view.AddTxOuts(originTx, block.Height())
 				continue
 			}
 
@@ -725,9 +722,8 @@ func (view *UtxoViewpoint) findInputsToFetch(block *hnsutil.Block) []wire.OutPoi
 
 // fetchInputUtxos loads the unspent transaction outputs for the inputs
 // referenced by the transactions in the given block into the view from the
-// cache as needed.  In particular, referenced entries that are earlier in
-// the block are added to the view and entries that are already in the view
-// are not modified.
+// cache as needed.  It does not add outputs created in the given block to the
+// view.  Entries that are already in the view are not modified.
 func (view *UtxoViewpoint) fetchInputUtxos(cache *utxoCache, block *hnsutil.Block) error {
 	return view.fetchUtxosFromCache(cache, view.findInputsToFetch(block))
 }

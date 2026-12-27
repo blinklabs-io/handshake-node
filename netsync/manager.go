@@ -449,6 +449,7 @@ func (sm *SyncManager) failActiveQueuedRequest(peer *peerpkg.Peer,
 	}
 	sm.syncPeer = nil
 	sm.deferredSyncRequest = nil
+	sm.exitIBDIfAligned()
 	sm.startSync()
 	sm.retryRequests(retries)
 }
@@ -732,8 +733,10 @@ func addRequestRetry(retries map[*peerpkg.Peer][]*wire.InvVect,
 // retryRequests asks each backup announcer for the inventory released from its
 // owner.
 func (sm *SyncManager) retryRequests(retries map[*peerpkg.Peer][]*wire.InvVect) {
-	// Inventory learned during IBD is not requested from announcers.
-	if sm.ibdMode {
+	// Inventory learned during IBD is not requested from announcers until
+	// the verified header chain and validated chain agree, as in
+	// handleInvMsg.
+	if sm.ibdMode && !sm.current() {
 		return
 	}
 	for peer, invVects := range retries {
@@ -917,18 +920,18 @@ func (sm *SyncManager) updateSyncPeer(dcSyncPeer bool) {
 
 	sm.syncPeer = nil
 	sm.deferredSyncRequest = nil
+	sm.exitIBDIfAligned()
+	sm.startSync()
+}
 
-	// A direct block can put the best chain ahead of its header view.  Clear
-	// IBD only when the header tip lies on the validated chain; otherwise a
-	// known header still needs its block and IBD continues until startSync
-	// selects another peer.
-	_, bestHeaderHeight := sm.chain.BestHeader()
-	if sm.chain.IsCurrent() &&
-		sm.chain.BestChainHeaderForkHeight() == bestHeaderHeight {
-
+// exitIBDIfAligned clears IBD after the sync peer is dropped.  A direct block
+// can put the best chain ahead of its header view.  Clear IBD only when the
+// header tip lies on the validated chain; otherwise a known header still needs
+// its block and IBD continues until startSync selects another peer.
+func (sm *SyncManager) exitIBDIfAligned() {
+	if sm.current() {
 		sm.ibdMode = false
 	}
-	sm.startSync()
 }
 
 // handleTxMsg handles transaction messages from all peers.
@@ -1478,7 +1481,14 @@ func (sm *SyncManager) handleHeadersMsg(hmsg *headersMsg) {
 			sm.lastProgressTime = time.Now()
 		}
 
-		if bestHeight < sm.syncPeer.LastBlock() {
+		// A full batch that did not advance the best header continues
+		// even when the peer's advertised height is not above it, so a
+		// lower-work fork beyond this batch can still be found.
+		// Only the sync peer's batches continue: a replay from another
+		// peer must not make the sync peer walk known headers again.
+		fullLowerWorkBatch := peer == sm.syncPeer && !bestAdvanced &&
+			numHeaders == wire.MaxBlockHeadersPerMsg
+		if bestHeight < sm.syncPeer.LastBlock() || fullLowerWorkBatch {
 			var locator blockchain.BlockLocator
 			switch {
 			case bestAdvanced:
@@ -1490,7 +1500,7 @@ func (sm *SyncManager) handleHeadersMsg(hmsg *headersMsg) {
 					return
 				}
 
-			case numHeaders == wire.MaxBlockHeadersPerMsg:
+			case fullLowerWorkBatch:
 				// Continue a lower-work fork from its last header without
 				// counting the known headers as progress.
 				lastHash := msg.Headers[numHeaders-1].BlockHash()
@@ -2127,9 +2137,10 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 	case blockchain.NTBlockConnected:
 		// A disconnect can repopulate the pool before we catch up, and
 		// a claim or airdrop proof or a local submission can sit in it,
-		// so only an empty pool lets us skip the cleanup.  The fee
-		// estimator is useless unless we're caught up.
-		isCurrent := sm.current()
+		// so only an empty pool lets us skip the cleanup.  Known headers
+		// ahead of the tip do not count: their blocks connect one at a
+		// time.  The fee estimator is useless unless we're caught up.
+		isCurrent := sm.chain.IsCurrent()
 		if !isCurrent && (sm.txMemPool == nil || sm.txMemPool.IsEmpty()) {
 			return
 		}

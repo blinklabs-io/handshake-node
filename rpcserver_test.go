@@ -1298,6 +1298,13 @@ func TestGetNetworkInfo(t *testing.T) {
 	require.Equal(t, "204.124.1.1", info.LocalAddresses[0].Address)
 	require.Equal(t, uint16(12038), info.LocalAddresses[0].Port)
 	require.Equal(t, int32(3), info.LocalAddresses[0].Score)
+
+	// The reply is marshalled for the client; its warnings must encode.
+	encoded, err := json.Marshal(result)
+	require.NoError(t, err)
+	var decoded map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(encoded, &decoded))
+	require.JSONEq(t, `[]`, string(decoded["warnings"]))
 }
 
 type gbtTestTxSource struct {

@@ -28,7 +28,7 @@ import (
 
 	"github.com/blinklabs-io/handshake-node/chaincfg"
 	"github.com/blinklabs-io/handshake-node/hnsjson"
-	"github.com/btcsuite/go-socks/socks"
+	"github.com/blinklabs-io/handshake-node/internal/socks"
 	"github.com/gorilla/websocket"
 )
 
@@ -1538,7 +1538,9 @@ func dial(config *ConnConfig) (*websocket.Conn, error) {
 			Username: config.ProxyUser,
 			Password: config.ProxyPass,
 		}
-		dialer.NetDial = proxy.Dial
+		// The context dialer keeps the handshake timeout over the proxy
+		// handshake too; gorilla ignores NetDial when NetDialContext is set.
+		dialer.NetDialContext = proxy.DialContext
 	}
 
 	// The RPC server requires basic authorization, so create a custom
