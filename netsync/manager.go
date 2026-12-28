@@ -1117,13 +1117,23 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 	// If we didn't ask for this block then the peer is misbehaving.
 	blockHash := bmsg.block.Hash()
 	if _, exists = state.requestedBlocks[*blockHash]; !exists {
-		// A late reply to a request released from this peer is ignored:
-		// another peer may hold the request now.
+		// A late reply to a request released from this peer is ignored
+		// only while another peer holds the request or the chain already
+		// has the block.  Otherwise this reply is the only copy, so it is
+		// processed like a requested block.
 		if _, released := state.releasedBlocks[*blockHash]; released {
 			delete(state.releasedBlocks, *blockHash)
-			log.Debugf("Ignoring released block %v from %s", blockHash,
-				peer)
-			return
+			_, held := sm.requestedBlocks[*blockHash]
+			if !held {
+				haveBlock, err := sm.chain.HaveBlock(blockHash)
+				held = err != nil || haveBlock
+			}
+			if held {
+				log.Debugf("Ignoring released block %v from %s",
+					blockHash, peer)
+				return
+			}
+			exists = true
 		}
 
 		// The regression test intentionally sends some blocks twice
@@ -1131,7 +1141,7 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 		// the peer or ignore the block when we're in regression test
 		// mode in this case so the chain code is actually fed the
 		// duplicate blocks.
-		if sm.chainParams.Name != chaincfg.RegressionNetParams.Name {
+		if !exists && sm.chainParams.Name != chaincfg.RegressionNetParams.Name {
 			log.Warnf("Got unrequested block %v from %s -- "+
 				"disconnecting", blockHash, peer.Addr())
 			peer.Disconnect()

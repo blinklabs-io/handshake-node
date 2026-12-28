@@ -10,6 +10,7 @@ import (
 
 	"github.com/blinklabs-io/handshake-node/chaincfg"
 	"github.com/blinklabs-io/handshake-node/chaincfg/chainhash"
+	"github.com/blinklabs-io/handshake-node/hnsutil"
 	"github.com/blinklabs-io/handshake-node/mempool"
 	"github.com/blinklabs-io/handshake-node/peer"
 	"github.com/blinklabs-io/handshake-node/wire"
@@ -278,6 +279,74 @@ func TestStalledPeerLateBlockIsIgnored(t *testing.T) {
 	sm.handleBlockMsg(&blockMsg{block: next, peer: owner})
 	require.True(t, owner.Connected(),
 		"a late reply to a released request must not disconnect the peer")
+}
+
+// lateBlockFixture releases a block request from a connected sync peer at our
+// height and returns the peer, its state, and the released block.
+func lateBlockFixture(t *testing.T) (*SyncManager, *peer.Peer, *peerSyncState,
+	*hnsutil.Block, func()) {
+
+	t.Helper()
+	params := chaincfg.RegressionNetParams
+	params.Checkpoints = nil
+	// Regression test mode accepts unrequested blocks, so use another name.
+	params.Name = "netsync-late-reply"
+	sm, tearDown := makeMockSyncManager(t, &params)
+	sm.txMemPool = mempool.New(&mempool.Config{})
+	tip := addCurrentTip(t, sm, &params, *params.GenesisHash, 0)
+
+	owner, ownerRemote, cleanupOwner := connectSyncTestPeer(t, &params, 1)
+	state := newRequestTestState()
+	sm.peerStates[owner] = state
+
+	next := generateTestBlocksFrom(t, &params, *tip.Hash(),
+		tip.MsgBlock().Header.Timestamp, 1, 1, 0)[0]
+	hash := *next.Hash()
+	announceInv(t, sm, owner, wire.NewInvVect(wire.InvTypeBlock, &hash))
+	requireGetData(t, ownerRemote, &params, hash)
+
+	sm.syncPeer = owner
+	sm.lastProgressTime = time.Now().Add(-maxStallDuration - time.Minute)
+	sm.handleStallSample()
+	require.True(t, owner.Connected())
+	require.NotContains(t, state.requestedBlocks, hash)
+	require.NotContains(t, sm.requestedBlocks, hash)
+	return sm, owner, state, next, func() {
+		cleanupOwner()
+		tearDown()
+	}
+}
+
+// TestStalledPeerLateBlockIsProcessedWithoutReplacement checks that a late
+// reply is not dropped when no other peer holds the released request.
+func TestStalledPeerLateBlockIsProcessedWithoutReplacement(t *testing.T) {
+	t.Parallel()
+
+	sm, owner, _, next, cleanup := lateBlockFixture(t)
+	defer cleanup()
+
+	sm.handleBlockMsg(&blockMsg{block: next, peer: owner})
+	require.True(t, owner.Connected())
+	have, err := sm.chain.HaveBlock(next.Hash())
+	require.NoError(t, err)
+	require.True(t, have,
+		"the late reply was the only copy and must be processed")
+}
+
+// TestStalledPeerLateBlockIgnoredWhileAnotherPeerHoldsRequest checks that a
+// late reply is dropped when a replacement peer already holds the request.
+func TestStalledPeerLateBlockIgnoredWhileAnotherPeerHoldsRequest(t *testing.T) {
+	t.Parallel()
+
+	sm, owner, _, next, cleanup := lateBlockFixture(t)
+	defer cleanup()
+	sm.requestedBlocks[*next.Hash()] = struct{}{}
+
+	sm.handleBlockMsg(&blockMsg{block: next, peer: owner})
+	require.True(t, owner.Connected())
+	have, err := sm.chain.HaveBlock(next.Hash())
+	require.NoError(t, err)
+	require.False(t, have, "the replacement peer owns the request")
 }
 
 // TestRetryKeepsReleasedRequestWhileBackupPending checks that a released
