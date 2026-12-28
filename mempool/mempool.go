@@ -2644,6 +2644,19 @@ func (mp *TxPool) Count() int {
 	return count
 }
 
+// IsEmpty returns whether the main transaction pool, the orphan pool and the
+// claim and airdrop proof pool are all empty.
+//
+// This function is safe for concurrent access.
+func (mp *TxPool) IsEmpty() bool {
+	mp.mtx.RLock()
+	empty := len(mp.pool) == 0 && len(mp.orphans) == 0 &&
+		len(mp.coinbaseProofs) == 0
+	mp.mtx.RUnlock()
+
+	return empty
+}
+
 // TxHashes returns a slice of hashes for all the transactions in the memory
 // pool.
 //

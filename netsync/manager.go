@@ -187,6 +187,11 @@ type peerSyncState struct {
 	requestedTxns       map[chainhash.Hash]struct{}
 	requestedBlocks     map[chainhash.Hash]struct{}
 	requestedProofs     map[chainhash.Hash]struct{}
+
+	// releasedBlocks holds the blocks released from this peer by its last
+	// request cleanup, so a late reply from a peer that stays connected is
+	// ignored instead of treated as unrequested.
+	releasedBlocks map[chainhash.Hash]struct{}
 }
 
 // inFlightRequest records which peer owes a requested block or transaction,
@@ -314,6 +319,14 @@ func (sm *SyncManager) findNextHeaderCheckpoint(height int32) *chaincfg.Checkpoi
 func (sm *SyncManager) fetchHigherPeers(height int32) []*peerpkg.Peer {
 	higherPeers := make([]*peerpkg.Peer, 0, len(sm.peerStates))
 	for peer, state := range sm.peerStates {
+		// A disconnected peer stays in peerStates until its done event is
+		// processed.  Do not select it again during rotation.
+		select {
+		case <-peer.Done():
+			continue
+		default:
+		}
+
 		if !state.syncCandidate {
 			continue
 		}
@@ -435,13 +448,15 @@ func (sm *SyncManager) failActiveQueuedRequest(peer *peerpkg.Peer,
 	if peer != sm.syncPeer {
 		return
 	}
+	retries := make(map[*peerpkg.Peer][]*wire.InvVect)
 	if state := sm.peerStates[peer]; state != nil {
-		sm.clearRequestedState(state)
+		sm.clearRequestedState(peer, state, retries)
 	}
 	sm.syncPeer = nil
 	sm.deferredSyncRequest = nil
 	sm.exitIBDIfAligned()
 	sm.startSync()
+	sm.retryRequests(retries)
 }
 
 func (sm *SyncManager) retryActiveSyncRequest() {
@@ -653,10 +668,12 @@ func (sm *SyncManager) handleStallSample() {
 		return
 	}
 
-	sm.clearRequestedState(state)
+	retries := make(map[*peerpkg.Peer][]*wire.InvVect)
+	sm.clearRequestedState(sm.syncPeer, state, retries)
 
 	disconnectSyncPeer := sm.shouldDCStalledSyncPeer()
 	sm.updateSyncPeer(disconnectSyncPeer)
+	sm.retryRequests(retries)
 }
 
 // expireRequests releases block and transaction requests that their owner has
@@ -698,15 +715,29 @@ func (sm *SyncManager) expireRequests(now time.Time) {
 			if isBlock && owner == sm.syncPeer {
 				owner.Disconnect()
 			}
-			if request.backup != nil {
-				retries[request.backup] = append(retries[request.backup],
-					wire.NewInvVect(request.backupType, &hash))
-			}
+			addRequestRetry(retries, hash, request)
 		}
 	}
 	collect(sm.blockRequests, sm.requestedBlocks, true)
 	collect(sm.txRequests, sm.requestedTxns, false)
+	sm.retryRequests(retries)
+}
 
+// addRequestRetry records the backup announcer of a released request as the
+// peer to ask for the hash instead.
+func addRequestRetry(retries map[*peerpkg.Peer][]*wire.InvVect,
+	hash chainhash.Hash, request inFlightRequest) {
+
+	if request.backup == nil {
+		return
+	}
+	retries[request.backup] = append(retries[request.backup],
+		wire.NewInvVect(request.backupType, &hash))
+}
+
+// retryRequests asks each backup announcer for the inventory released from its
+// owner.
+func (sm *SyncManager) retryRequests(retries map[*peerpkg.Peer][]*wire.InvVect) {
 	// Inventory learned during IBD is not requested from announcers until
 	// the verified header chain and validated chain agree, as in
 	// handleInvMsg.
@@ -714,11 +745,16 @@ func (sm *SyncManager) expireRequests(now time.Time) {
 		return
 	}
 	for peer, invVects := range retries {
+		// A peer with a deferred batch still queues the released
+		// requests; the loop below sends nothing while it is pending.
 		state := sm.peerStates[peer]
-		if state == nil || state.requestRetryPending {
+		if state == nil {
 			continue
 		}
 		for _, iv := range invVects {
+			if len(state.requestQueue) >= wire.MaxInvPerMsg {
+				break
+			}
 			if haveInv, err := sm.haveInventory(iv); err != nil || haveInv {
 				continue
 			}
@@ -746,8 +782,24 @@ func trackRequest(info *map[chainhash.Hash]inFlightRequest,
 	(*info)[hash] = inFlightRequest{peer: peer, requestedAt: time.Now()}
 }
 
+// backupAvailable reports whether a backup announcer is still registered and
+// has not started disconnecting.  Its done event can arrive after its Done
+// channel closes, and until then the peer stays in peerStates.
+func (sm *SyncManager) backupAvailable(backup *peerpkg.Peer) bool {
+	if backup == nil || sm.peerStates[backup] == nil {
+		return false
+	}
+	select {
+	case <-backup.Done():
+		return false
+	default:
+		return true
+	}
+}
+
 // noteBackupAnnouncer remembers peer as a retry source for a request that
-// another peer owns.  A backup that has since disconnected is replaced.
+// another peer owns.  A backup that has disconnected or is disconnecting is
+// replaced.
 func (sm *SyncManager) noteBackupAnnouncer(
 	info map[chainhash.Hash]inFlightRequest, iv *wire.InvVect,
 	peer *peerpkg.Peer) {
@@ -756,7 +808,7 @@ func (sm *SyncManager) noteBackupAnnouncer(
 	if !ok || request.peer == peer {
 		return
 	}
-	if request.backup != nil && sm.peerStates[request.backup] != nil {
+	if sm.backupAvailable(request.backup) {
 		return
 	}
 	request.backup = peer
@@ -798,34 +850,62 @@ func (sm *SyncManager) handleDonePeerMsg(peer *peerpkg.Peer) {
 
 	log.Infof("Lost peer %s", peer)
 
-	sm.clearRequestedState(state)
+	retries := make(map[*peerpkg.Peer][]*wire.InvVect)
+	sm.clearRequestedState(peer, state, retries)
 
 	if peer == sm.syncPeer {
 		// Update the sync peer. The server has already disconnected the
 		// peer before signaling to the sync manager.
 		sm.updateSyncPeer(false)
 	}
+	sm.retryRequests(retries)
 }
 
-// clearRequestedState wipes all expected transactions and blocks from the sync
-// manager's requested maps that were requested under a peer's sync state, This
-// allows them to be rerequested by a subsequent sync peer.
-func (sm *SyncManager) clearRequestedState(state *peerSyncState) {
-	// Remove requested transactions from the global map so that they will
-	// be fetched from elsewhere next time we get an inv.
-	for txHash := range state.requestedTxns {
-		delete(sm.requestedTxns, txHash)
-	}
+// releaseRequest drops a global request and records its backup announcer in
+// retries.  A request without an owner entry has no backup to ask.
+func (sm *SyncManager) releaseRequest(hash chainhash.Hash,
+	global map[chainhash.Hash]struct{},
+	info map[chainhash.Hash]inFlightRequest,
+	retries map[*peerpkg.Peer][]*wire.InvVect) {
 
-	// Remove requested blocks from the global map so that they will be
-	// fetched from elsewhere next time we get an inv.
-	for blockHash := range state.requestedBlocks {
-		delete(sm.requestedBlocks, blockHash)
+	request, tracked := info[hash]
+	delete(global, hash)
+	delete(info, hash)
+	if tracked {
+		addRequestRetry(retries, hash, request)
 	}
+}
+
+// clearRequestedState empties a peer's requested maps and releases the matching
+// global requests so another peer can be asked for them.  Emptying the peer's
+// own maps matters as much as the global ones: a late notfound from this peer
+// must find nothing to release once a replacement peer holds the request.  The
+// backup announcer of each released request is recorded in retries.
+func (sm *SyncManager) clearRequestedState(peer *peerpkg.Peer,
+	state *peerSyncState, retries map[*peerpkg.Peer][]*wire.InvVect) {
+
+	for txHash := range state.requestedTxns {
+		delete(state.requestedTxns, txHash)
+		sm.releaseRequest(txHash, sm.requestedTxns, sm.txRequests,
+			retries)
+	}
+	var released map[chainhash.Hash]struct{}
+	if len(state.requestedBlocks) > 0 {
+		released = make(map[chainhash.Hash]struct{},
+			len(state.requestedBlocks))
+	}
+	for blockHash := range state.requestedBlocks {
+		delete(state.requestedBlocks, blockHash)
+		released[blockHash] = struct{}{}
+		sm.releaseRequest(blockHash, sm.requestedBlocks,
+			sm.blockRequests, retries)
+	}
+	state.releasedBlocks = released
 
 	// Remove requested claim and airdrop proofs from the global map so that
 	// they will be fetched from elsewhere next time we get an inv.
 	for proofHash := range state.requestedProofs {
+		delete(state.requestedProofs, proofHash)
 		delete(sm.requestedProofs, proofHash)
 	}
 }
@@ -1037,12 +1117,31 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 	// If we didn't ask for this block then the peer is misbehaving.
 	blockHash := bmsg.block.Hash()
 	if _, exists = state.requestedBlocks[*blockHash]; !exists {
+		// A late reply to a request released from this peer is ignored
+		// only while another peer holds the request or the chain already
+		// has the block.  Otherwise this reply is the only copy, so it is
+		// processed like a requested block.
+		if _, released := state.releasedBlocks[*blockHash]; released {
+			delete(state.releasedBlocks, *blockHash)
+			_, held := sm.requestedBlocks[*blockHash]
+			if !held {
+				haveBlock, err := sm.chain.HaveBlock(blockHash)
+				held = err != nil || haveBlock
+			}
+			if held {
+				log.Debugf("Ignoring released block %v from %s",
+					blockHash, peer)
+				return
+			}
+			exists = true
+		}
+
 		// The regression test intentionally sends some blocks twice
 		// to test duplicate block insertion fails.  Don't disconnect
 		// the peer or ignore the block when we're in regression test
 		// mode in this case so the chain code is actually fed the
 		// duplicate blocks.
-		if sm.chainParams.Name != chaincfg.RegressionNetParams.Name {
+		if !exists && sm.chainParams.Name != chaincfg.RegressionNetParams.Name {
 			log.Warnf("Got unrequested block %v from %s -- "+
 				"disconnecting", blockHash, peer.Addr())
 			peer.Disconnect()
@@ -1116,32 +1215,13 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 	// other peers based on their last announced block hash. This allows us
 	// to dynamically update the block heights of peers, avoiding stale
 	// heights when looking for a new sync peer. Upon acceptance of a block
-	// or recognition of an orphan, we also use this information to update
-	// the block heights over other peers who's invs may have been ignored
-	// if we are actively syncing while the chain is not yet current or
-	// who may have lost the lock announcement race.
+	// we also use this information to update the block heights over other
+	// peers whose invs may have been ignored while syncing.
 	var heightUpdate int32
 	var blkHashUpdate *chainhash.Hash
 
 	// Request the parents for the orphan block from the peer that sent it.
 	if isOrphan {
-		// We've just received an orphan block from a peer. In order
-		// to update the height of the peer, we extract the Handshake
-		// coinbase height from tx.LockTime.
-		if len(bmsg.block.Transactions()) > 0 {
-			coinbaseTx := bmsg.block.Transactions()[0]
-			cbHeight, err := blockchain.CoinbaseBlockHeight(coinbaseTx)
-			if err != nil {
-				log.Warnf("Unable to extract height from "+
-					"coinbase tx: %v", err)
-			} else {
-				log.Debugf("Extracted height of %v from "+
-					"orphan block", cbHeight)
-				heightUpdate = cbHeight
-				blkHashUpdate = blockHash
-			}
-		}
-
 		orphanRoot := sm.chain.GetOrphanRoot(blockHash)
 		locator, err := sm.chain.LatestBlockLocator()
 		if err != nil {
@@ -1177,12 +1257,13 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 	}
 
 	// Update the block height for this peer. But only send a message to
-	// the server for updating peer heights if this is an orphan or our
-	// chain is "current". This avoids sending a spammy amount of messages
-	// if we're syncing the chain from scratch.
+	// the server for updating peer heights if our chain is "current". An
+	// orphan's coinbase height has not been checked against its parent, so
+	// it is never used. This avoids sending a spammy amount of messages
+	// while syncing.
 	if blkHashUpdate != nil && heightUpdate != 0 {
 		peer.UpdateLastBlockHeight(heightUpdate)
-		if isOrphan || sm.current() {
+		if sm.current() {
 			go sm.peerNotifier.UpdatePeerHeights(blkHashUpdate, heightUpdate,
 				peer)
 		}
@@ -1538,6 +1619,7 @@ func (sm *SyncManager) handleNotFoundMsg(nfmsg *notFoundMsg) {
 	}
 	sm.ensureRequestedProofMaps(state)
 
+	retries := make(map[*peerpkg.Peer][]*wire.InvVect)
 	missingSyncBlock := false
 	for _, inv := range nfmsg.notFound.InvVects() {
 		// verify the hash was actually announced by the peer
@@ -1548,7 +1630,8 @@ func (sm *SyncManager) handleNotFoundMsg(nfmsg *notFoundMsg) {
 		case wire.InvTypeBlock:
 			if _, exists := state.requestedBlocks[inv.Hash]; exists {
 				delete(state.requestedBlocks, inv.Hash)
-				delete(sm.requestedBlocks, inv.Hash)
+				sm.releaseRequest(inv.Hash, sm.requestedBlocks,
+					sm.blockRequests, retries)
 				if sm.ibdMode && peer == sm.syncPeer {
 					missingSyncBlock = true
 				}
@@ -1559,7 +1642,8 @@ func (sm *SyncManager) handleNotFoundMsg(nfmsg *notFoundMsg) {
 		case wire.InvTypeTx:
 			if _, exists := state.requestedTxns[inv.Hash]; exists {
 				delete(state.requestedTxns, inv.Hash)
-				delete(sm.requestedTxns, inv.Hash)
+				sm.releaseRequest(inv.Hash, sm.requestedTxns, sm.txRequests,
+					retries)
 			}
 
 		case wire.InvTypeClaim:
@@ -1571,6 +1655,8 @@ func (sm *SyncManager) handleNotFoundMsg(nfmsg *notFoundMsg) {
 			}
 		}
 	}
+
+	sm.retryRequests(retries)
 
 	if missingSyncBlock {
 		log.Warnf("Sync peer %s could not provide a requested "+
@@ -2085,11 +2171,13 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 
 	// A block has been connected to the main block chain.
 	case blockchain.NTBlockConnected:
-		// Don't attempt to update the mempool if the validated chain is
-		// not current.  The mempool is empty and the fee estimator is
-		// useless unless we're caught up.  Known headers ahead of the tip
-		// do not skip this cleanup: their blocks connect one at a time.
-		if !sm.chain.IsCurrent() {
+		// A disconnect can repopulate the pool before we catch up, and
+		// a claim or airdrop proof or a local submission can sit in it,
+		// so only an empty pool lets us skip the cleanup.  Known headers
+		// ahead of the tip do not count: their blocks connect one at a
+		// time.  The fee estimator is useless unless we're caught up.
+		isCurrent := sm.chain.IsCurrent()
+		if !isCurrent && (sm.txMemPool == nil || sm.txMemPool.IsEmpty()) {
 			return
 		}
 
@@ -2142,7 +2230,7 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 		}
 
 		// Register block with the fee estimator, if it exists.
-		if sm.feeEstimator != nil {
+		if isCurrent && sm.feeEstimator != nil {
 			err := sm.feeEstimator.RegisterBlock(block)
 
 			// If an error is somehow generated then the fee estimator
