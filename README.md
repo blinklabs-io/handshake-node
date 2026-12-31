@@ -42,7 +42,8 @@ The current release is 0.6.0 for Handshake mainnet. It includes:
   mainnet-readiness validation.
 - Full-block Handshake P2P service suitable for cdnsd indexing.
 - Initial block download that gates fast validation on proven checkpoints,
-  expires requests to silent peers, and retries them from other peers.
+  expires requests to silent peers, and, once the chain is current, retries
+  them from other peers.
 - SOCKS5 proxy and Tor support, including onion peers and stream isolation.
 
 ## Requirements
@@ -111,14 +112,21 @@ Integration tests run serially because the daemon harness allocates local
 ports:
 
 ```bash
-make integration
+go test -p 1 -v -tags=rpctest ./integration/...
 ```
 
-Live protocol tests against a pinned hsd checkout:
+Live protocol tests need an hsd v8.0.0 checkout at the pinned commit with its
+locked dependencies installed:
 
 ```bash
-make hsd-interop HSD_DIR=/path/to/hsd
+git clone https://github.com/handshake-org/hsd.git /tmp/hsd-v8
+git -C /tmp/hsd-v8 switch --detach 9f013c1cb7f92edf94db69fbd69daf34adf655fb
+npm ci --prefix /tmp/hsd-v8
+HSD_DIR=/tmp/hsd-v8 make hsd-interop
 ```
+
+See [docs/readiness/mainnet.md](docs/readiness/mainnet.md) for what the gate
+covers.
 
 ## Documentation
 
