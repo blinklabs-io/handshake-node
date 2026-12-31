@@ -15,7 +15,7 @@ must manage keys, signing, coin selection, and wallet state externally.
 
 ## Current Status
 
-The current release is 0.5.0 for Handshake mainnet. It includes:
+The current release is 0.6.0 for Handshake mainnet. It includes:
 
 - Handshake mainnet and regtest chain parameters.
 - Blake2b/SHA3 Handshake proof-of-work and 236-byte block headers.
@@ -27,7 +27,10 @@ The current release is 0.5.0 for Handshake mainnet. It includes:
 - Mempool, mining, `getblocktemplate`, coinbase proof handling, and a Stratum
   v1 MVP server.
 - Authenticated JSON-RPC, websocket notifications, unsigned covenant
-  constructors, `hnsctl`, and `rpcclient` support.
+  constructors, `hnsctl`, and `rpcclient` support. Websocket clients that are
+  slow, unauthenticated, or stalled are bounded and disconnected.
+- An optional [UTxO RPC](https://utxorpc.org) v1beta server (Connect, gRPC and
+  gRPC-Web), disabled unless a listen address is configured.
 - hsd-compatible claim and airdrop proof relay, submission RPCs, and expanded
   operational RPC coverage.
 - Handshake bloom filtering and partial Merkle proofs compatible with hsd.
@@ -38,11 +41,15 @@ The current release is 0.5.0 for Handshake mainnet. It includes:
 - A resumable hsd parity runner and pinned interoperability/recovery tests for
   mainnet-readiness validation.
 - Full-block Handshake P2P service suitable for cdnsd indexing.
+- Initial block download that gates fast validation on proven checkpoints,
+  expires requests to silent peers, and retries them from other peers.
+- SOCKS5 proxy and Tor support, including onion peers and stream isolation.
 
 ## Requirements
 
-[Go](https://go.dev/doc/install) 1.27.5 or newer. The module toolchain
-directive automatically selects a patched Go toolchain when supported.
+[Go](https://go.dev/doc/install) 1.27.5 or newer. The modules declare
+`go 1.27.5`, so an older Go (1.21 or later) downloads that toolchain
+automatically unless `GOTOOLCHAIN=local` is set.
 
 ## Build
 
@@ -64,8 +71,9 @@ go install -v . ./cmd/...
 handshake-node
 ```
 
-The daemon can start with no configuration, but production deployments should
-set explicit RPC credentials and review listener settings:
+The daemon can start with no configuration. The JSON-RPC server stays disabled
+until credentials are set with `--rpcuser`/`--rpcpass` or
+`--rpclimituser`/`--rpclimitpass`:
 
 ```bash
 handshake-node \
@@ -85,10 +93,12 @@ Environment variables use the `HANDSHAKE_NODE_` prefix, for example
 | 12037 | Mainnet RPC |
 | 12039 | Prometheus metrics, disabled by default |
 | 12040 | Stratum, disabled by default |
+| 12041 | UTxO RPC, disabled by default |
 
-RPC is authenticated and TLS-enabled by default. Do not expose RPC, metrics, or
-Stratum listeners publicly without reviewing the security options in
-`docs/configuration.md`.
+JSON-RPC is authenticated and TLS-enabled by default. The UTxO RPC endpoint is
+not authenticated, so a non-loopback bind needs `--utxorpcallowpublic`. Do not
+expose RPC, UTxO RPC, metrics, or Stratum listeners publicly without reviewing
+the security options in `docs/configuration.md` and `docs/utxo_rpc.md`.
 
 ## Test
 
@@ -97,11 +107,17 @@ make unit
 make lint
 ```
 
-Integration tests are run serially because the daemon harness allocates local
+Integration tests run serially because the daemon harness allocates local
 ports:
 
 ```bash
-go test -p 1 -v -tags=rpctest ./integration/...
+make integration
+```
+
+Live protocol tests against a pinned hsd checkout:
+
+```bash
+make hsd-interop HSD_DIR=/path/to/hsd
 ```
 
 ## Documentation
@@ -111,6 +127,7 @@ go test -p 1 -v -tags=rpctest ./integration/...
 - [JSON-RPC API](docs/json_rpc_api.md)
 - [UTxO RPC](docs/utxo_rpc.md)
 - [Mining](docs/mining.md)
+- [Tor](docs/configuring_tor.md)
 - [Wallet integration](docs/wallet.md)
 - [cdnsd integration](docs/cdnsd.md)
 - [Docker](docs/using_docker.md)
